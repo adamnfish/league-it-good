@@ -128,9 +128,9 @@ def test_player_points_come_from_live_data_not_bootstrap():
         captains = analysis.analyze_captain_choices(STANDINGS, 5, PLAYERS_BOOTSTRAP, player_points)
         differential = analysis.analyze_best_differential(STANDINGS, 5, PLAYERS_BOOTSTRAP, player_points)
 
-    assert captains == {'Erling Haaland': {'points': 6, 'managers': ['Adam Smith', 'Dave Jones']}}
+    assert captains == {10: {'name': 'Haaland', 'points': 6, 'managers': ['Adam Smith', 'Dave Jones']}}
     assert differential['result'] == {
-        'manager': 'Dave Jones', 'points': 17, 'player_name': 'Antoine Semenyo',
+        'manager': 'Dave Jones', 'points': 17, 'player_name': 'Semenyo',
     }
 
 
