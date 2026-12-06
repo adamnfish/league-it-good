@@ -492,16 +492,15 @@ def calculate_best_chip_returns(league_id: int, gameweeks: List[int]) -> Dict[st
                         # Get player IDs from previous gameweek
                         prev_player_ids = {pick['element'] for pick in prev_manager_data['picks']}
 
-                        # Find new players and sum their points
+                        # Sum the base points of new players who scored for the
+                        # manager, ignoring captaincy
                         wildcard_points = 0
                         for pick in manager_data['picks']:
                             player_id = pick['element']
-                            # Only count new players who are starting (multiplier > 0)
                             if player_id not in prev_player_ids and pick.get('multiplier', 0) > 0:
                                 player = players_by_id.get(player_id)
                                 if player:
-                                    multiplier = pick.get('multiplier', 1)
-                                    wildcard_points += player_points.get(player_id, 0) * multiplier
+                                    wildcard_points += player_points.get(player_id, 0)
 
                         wildcard_returns.append((manager_name, wildcard_points, gameweek))
 
