@@ -275,7 +275,10 @@ def format_differential_analysis(result: Dict[str, Any]) -> str:
     """Format the differential pick section."""
     output = "\n🎯 *HIGHCONOCLAST*\n"
     output += f"Best Differential: _{result['manager']}_\n"
-    output += f"  {result['player_name']} ({result['points']} pts)\n"
+    if result.get('benched'):
+        output += f"  {result['player_name']} ({result['points']} pts, left on the bench)\n"
+    else:
+        output += f"  {result['player_name']} ({result['points']} pts)\n"
     return output
 
 

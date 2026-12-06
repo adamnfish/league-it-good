@@ -130,7 +130,7 @@ def test_player_points_come_from_live_data_not_bootstrap():
 
     assert captains == {10: {'name': 'Haaland', 'points': 6, 'managers': ['Adam Smith', 'Dave Jones']}}
     assert differential['result'] == {
-        'manager': 'Dave Jones', 'points': 17, 'player_name': 'Semenyo',
+        'manager': 'Dave Jones', 'points': 17, 'player_name': 'Semenyo', 'benched': False,
     }
 
 
@@ -146,3 +146,29 @@ def test_get_bootstrap_gameweek_is_the_current_gameweek():
 def test_get_bootstrap_gameweek_before_the_season_starts():
     bootstrap = {'events': [{'id': 1, 'is_current': False}]}
     assert analysis.fpl.get_bootstrap_gameweek(bootstrap) is None
+
+
+def test_benched_differential_is_flagged():
+    with patch.object(analysis.fpl, 'fetch_manager_gameweek',
+                      picks({
+                          1: [{'element': 10, 'position': 1, 'multiplier': 2}],
+                          2: [{'element': 10, 'position': 1, 'multiplier': 2},
+                              {'element': 20, 'position': 12, 'multiplier': 0}],
+                      })):
+        differential = analysis.analyze_best_differential(STANDINGS, 5, PLAYERS_BOOTSTRAP, {10: 6, 20: 17})
+
+    assert differential['result'] == {
+        'manager': 'Dave Jones', 'points': 17, 'player_name': 'Semenyo', 'benched': True,
+    }
+
+
+def test_bench_boosted_differential_counts_as_played():
+    with patch.object(analysis.fpl, 'fetch_manager_gameweek',
+                      picks({
+                          1: [{'element': 10, 'position': 1, 'multiplier': 2}],
+                          2: [{'element': 10, 'position': 1, 'multiplier': 2},
+                              {'element': 20, 'position': 12, 'multiplier': 1}],
+                      })):
+        differential = analysis.analyze_best_differential(STANDINGS, 5, PLAYERS_BOOTSTRAP, {10: 6, 20: 17})
+
+    assert differential['result']['benched'] is False

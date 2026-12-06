@@ -140,6 +140,10 @@ def analyze_best_differential(standings: list, gameweek: int, bootstrap_data: Di
                               player_points: Dict[int, int]) -> Dict[str, Any]:
     """
     Find the highest scoring player owned by only one manager (6+ points, no ties).
+
+    The player counts whether or not they played, and the result's 'benched'
+    flag says whether the manager left them on the bench. Players brought on
+    by bench boost count as played.
     
     Args:
         standings: League standings
@@ -151,6 +155,7 @@ def analyze_best_differential(standings: list, gameweek: int, bootstrap_data: Di
         dict: Result with 'result' (player info or None) and 'reason'
     """
     player_ownership: Dict[int, List[str]] = {}
+    benched_picks = set()
     
     # Count ownership for each player
     for manager in standings:
@@ -163,6 +168,8 @@ def analyze_best_differential(standings: list, gameweek: int, bootstrap_data: Di
             if player_id not in player_ownership:
                 player_ownership[player_id] = []
             player_ownership[player_id].append(manager['player_name'])
+            if pick['multiplier'] == 0:
+                benched_picks.add((player_id, manager['player_name']))
     
     # Find players owned by exactly one manager with 6+ points
     unique_picks = {}
@@ -175,7 +182,8 @@ def analyze_best_differential(standings: list, gameweek: int, bootstrap_data: Di
                     unique_picks[player_id] = {
                         'manager': managers[0],
                         'points': points,
-                        'player_name': fpl.get_player_name(player_id, bootstrap_data)
+                        'player_name': fpl.get_player_name(player_id, bootstrap_data),
+                        'benched': (player_id, managers[0]) in benched_picks
                     }
     
     # Find the highest scoring unique pick, but only if there's a clear winner
