@@ -14,19 +14,27 @@ import os
 from pathlib import Path
 
 import click
-from . import storage, fpl, analysis, display, stats
+import requests
+from . import storage, fpl, analysis, display, season, stats, sync
 
 
 class GroupedCommands(click.Group):
     """Custom Click Group that organizes commands into sections."""
 
+    def invoke(self, ctx):
+        """Show season errors from any command as a plain error message."""
+        try:
+            return super().invoke(ctx)
+        except season.SeasonError as e:
+            raise click.ClickException(str(e))
+
     def format_commands(self, ctx, formatter):
         """Format commands into grouped sections."""
         # Define command groups
         command_groups = {
-            'FPL Commands': ['leagues', 'gen', 'fetch'],
+            'FPL Commands': ['leagues', 'season', 'gen', 'fetch'],
             'Stats & Graphs': ['stats', 'graphs', 'graphs-config'],
-            'Backup Commands': ['backups', 'export', 'import', 'describe']
+            'Backup Commands': ['backups', 'export', 'import', 'describe', 'sync']
         }
 
         # Get all commands
@@ -93,44 +101,23 @@ def generate_summary(league_id: int, gameweek: int) -> str:
     bootstrap_data = fpl.fetch_bootstrap_data(gameweek)
     if not bootstrap_data:
         return "❌ Could not fetch player data"
+
+    live_data = fpl.fetch_gameweek_live(gameweek)
+    if not live_data:
+        return "❌ Could not fetch player points"
+    player_points = fpl.get_player_points(live_data)
     
     league_name = league_data['league']['name']
     standings = league_data['standings']['results']
 
-    # Analyze captain choices
-    print("🔄 Fetching captain details...")
-    captain_choices = analysis.analyze_captain_choices(standings, gameweek, bootstrap_data)
-    
-    # Analyze bench and positions
-    print("🔄 Analyzing bench points and position stats...")
-    bench_position_data = analysis.analyze_bench_and_positions(standings, gameweek, bootstrap_data)
-    
-    # Analyze differential picks
-    print("🔄 Analyzing differential picks...")
-    best_differential = analysis.analyze_best_differential(standings, gameweek, bootstrap_data)
-
-    # Analyze team overload violations
-    print("🔄 Checking team overload violations...")
-    team_overload = analysis.analyze_team_overload(standings, gameweek, bootstrap_data)
-
-    # Analyze transfers (if applicable)
-    transfer_stats = None
-    if gameweek > 1:
-        print("🔄 Analyzing transfers...")
-        transfer_stats = analysis.analyze_transfers(standings, gameweek, bootstrap_data)
-
-    # Analyze chip returns
-    print("🔄 Analyzing chip performance...")
-    chip_returns_data = analysis.analyze_chip_returns(standings, gameweek, bootstrap_data)
-
-    # Analyze chip availability
-    print("🔄 Checking chip availability...")
-    chip_availability = analysis.analyze_chip_availability(standings, gameweek, bootstrap_data)
-
     # Correct each manager's gameweek score from the gameweek-pinned picks cache
-    # (now populated by the analyses above) rather than trusting the standings'
-    # volatile event_total. Done before winner detection so the winner/streak and
-    # the displayed highest/lowest/average all use reliable scores.
+    # rather than trusting the standings' volatile event_total, and order the
+    # table by the corrected totals. Done before the analyses so that they list
+    # managers in this gameweek's league order, and before winner detection so
+    # the winner/streak and the displayed highest/lowest/average all use
+    # reliable scores.
+    for manager in standings:
+        fpl.fetch_manager_gameweek(manager['entry'], gameweek)
     authoritative = fpl.load_gameweek_scores(league_id, gameweek)
     if authoritative:
         scores_by_entry = {r['entry']: r for r in authoritative}
@@ -139,11 +126,51 @@ def generate_summary(league_id: int, gameweek: int) -> str:
             if record:
                 manager['event_total'] = record['event_total']
                 manager['total'] = record['total']
-
-    # Order the table and derive position changes from the now-reliable cumulative
-    # totals. calculate_proper_ranks assumes its input is sorted by total desc, and
-    # the previous week's totals come from the same gameweek-pinned picks cache.
     standings.sort(key=lambda m: m['total'], reverse=True)
+
+    # Analyze captain choices
+    print("🔄 Fetching captain details...")
+    captain_choices = analysis.analyze_captain_choices(standings, gameweek, bootstrap_data, player_points)
+    
+    # Analyze bench and positions
+    print("🔄 Analyzing bench points and position stats...")
+    bench_position_data = analysis.analyze_bench_and_positions(standings, gameweek, bootstrap_data, player_points)
+    
+    # Analyze differential picks
+    print("🔄 Analyzing differential picks...")
+    best_differential = analysis.analyze_best_differential(standings, gameweek, bootstrap_data, player_points)
+
+    # Analyze team overload violations
+    print("🔄 Checking team overload violations...")
+    # Players' teams come from the bootstrap, so they are only right for the
+    # gameweek that was current when it was fetched
+    bootstrap_gameweek = fpl.get_bootstrap_gameweek(bootstrap_data)
+    if bootstrap_gameweek == gameweek:
+        team_overload = analysis.analyze_team_overload(standings, gameweek, bootstrap_data)
+    else:
+        team_overload = []
+        print(
+            f"⚠️  Skipping team overloads: the cached bootstrap data was fetched "
+            f"during GW{bootstrap_gameweek}, not GW{gameweek}, so players' teams may be wrong"
+        )
+
+    # Analyze transfers (if applicable)
+    transfer_stats = None
+    if gameweek > 1:
+        print("🔄 Analyzing transfers...")
+        transfer_stats = analysis.analyze_transfers(standings, gameweek, bootstrap_data, player_points)
+
+    # Analyze chip returns
+    print("🔄 Analyzing chip performance...")
+    chip_returns_data = analysis.analyze_chip_returns(standings, gameweek, bootstrap_data, player_points)
+
+    # Analyze chip availability
+    print("🔄 Checking chip availability...")
+    chip_availability = analysis.analyze_chip_availability(standings, gameweek, bootstrap_data)
+
+    # Derive position changes from the reliable cumulative totals.
+    # calculate_proper_ranks assumes its input is sorted by total desc, and the
+    # previous week's totals come from the same gameweek-pinned picks cache.
     previous_records = None
     if gameweek > 1:
         previous_records = fpl.load_gameweek_scores(league_id, gameweek - 1)
@@ -495,6 +522,14 @@ def fetch(league_id, gameweek, all, force, dry_run):
 
     print(f"🔄 Fetching data for Gameweek {gameweek}...\n")
 
+    # Stop before writing anything if the API is serving a different season from the cache
+    if not dry_run:
+        try:
+            fpl.check_live_season()
+        except requests.exceptions.RequestException as e:
+            print(f"❌ Error: Could not fetch bootstrap data to check the season: {e}")
+            return
+
     # Determine target leagues
     if all:
         league_data = storage.get_cached_league_data()
@@ -529,6 +564,24 @@ def fetch(league_id, gameweek, all, force, dry_run):
     else:
         total_files_skipped += 1
         print("📊 Bootstrap data (cached)\n")
+
+    # Fetch player points for the gameweek (once, shared across all leagues)
+    live_path = storage.get_cache_path(gameweek, "live")
+    if not dry_run and (force or not storage.cache_exists(live_path)):
+        print("📊 Player points")
+        if fpl.fetch_gameweek_live(gameweek):
+            total_files_fetched += 1
+            print("  ✓ Fetched live.json\n")
+        else:
+            print("  ❌ Failed to fetch player points\n")
+            failed_fetches.append(("live", "Failed to fetch player points"))
+    elif dry_run:
+        exists = storage.cache_exists(live_path)
+        status = "exists, would skip" if exists and not force else "would fetch"
+        print(f"📊 Player points ({status})\n")
+    else:
+        total_files_skipped += 1
+        print("📊 Player points (cached)\n")
 
     # Fetch each league
     for idx, lid in enumerate(league_ids, 1):
@@ -640,7 +693,7 @@ def fetch(league_id, gameweek, all, force, dry_run):
 def leagues_cmd():
     """List all cached league IDs and their available gameweeks."""
     league_data = storage.get_cached_league_data()
-    display.format_admin_table(league_data)
+    display.format_admin_table(league_data, sorted(season.cache_seasons()))
 
 
 @cli.command('backups')
@@ -703,6 +756,10 @@ def import_backup_cmd(backup_name, use_full_path, dry_run):
         else:
             print(f"Importing from backup:\n{backup_path}\n")
 
+        # Stop before importing data from a different season to the cache
+        if season.check_backup(backup_path) is None:
+            print("⚠️  This backup has no bootstrap data, so its season can't be checked\n")
+
         # Perform import (or dry-run)
         import_result = storage.import_backup(backup_path, dry_run=dry_run)
 
@@ -728,6 +785,8 @@ def import_backup_cmd(backup_name, use_full_path, dry_run):
             print(f"↓ Total imported: {import_result['total_imported']} league/gameweek combinations ({import_result['file_count']} files)")
             print(f"- Total skipped: {import_result['total_skipped']} combinations (already exist)")
 
+    except season.SeasonError:
+        raise
     except FileNotFoundError as e:
         print(f"❌ Error: {e}")
     except Exception as e:
@@ -760,11 +819,134 @@ def describe(backup_name, use_full_path):
 
         # Display league data using existing format
         league_data = storage.describe_backup(backup_path)
-        display.format_admin_table(league_data)
+        display.format_admin_table(league_data, sorted(season.backup_seasons(backup_path)))
     except FileNotFoundError as e:
         print(f"❌ Error: {e}")
     except Exception as e:
         print(f"❌ Failed to describe backup: {e}")
+
+
+@cli.command('sync')
+@click.argument('mode', required=False, type=click.Choice(['save', 'load']))
+@click.option('--overwrite', is_flag=True,
+              help='Replace files that differ, in the direction given by MODE')
+@click.option('--dry-run', is_flag=True,
+              help='Show what would be copied without making changes')
+@click.option('--profile', '-p', envvar='LIG_AWS_PROFILE', required=True,
+              help='AWS CLI profile used for S3 calls (env: LIG_AWS_PROFILE)')
+@click.option('--bucket', '-b', envvar='LIG_S3_BUCKET', required=True,
+              help='S3 bucket holding backups (env: LIG_S3_BUCKET)')
+@click.option('--season', '-s', 'season_label', envvar='LIG_SEASON', default=None,
+              help="Season folder in the bucket, e.g. 2026-27 (env: LIG_SEASON, default: the cache's season)")
+def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
+    """Sync the cache with an S3 bucket.
+
+    With no MODE, copies files that exist on only one side, in both
+    directions. 'save' only uploads and 'load' only downloads.
+
+    Files that exist on both sides with different contents are reported and
+    left unchanged. Pass --overwrite with a MODE to replace them in that
+    direction. 'load --overwrite' creates a safety backup first.
+
+    \b
+    Examples:
+      lig sync                      # Copy missing files both ways
+      lig sync --dry-run            # Preview without making changes
+      lig sync save                 # Upload local files missing from S3
+      lig sync load --overwrite     # Replace local files that differ from S3
+    """
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    mode = mode or 'both'
+    if overwrite and mode == 'both':
+        raise click.UsageError(
+            "--overwrite needs a direction: use 'lig sync save --overwrite' or 'lig sync load --overwrite'"
+        )
+
+    cache_season = season.get_cache_season()
+    if season_label is None:
+        if cache_season is None:
+            raise click.UsageError("The cache has no season yet, so --season (or LIG_SEASON) is needed")
+        season_label = cache_season
+    elif not season.is_season_label(season_label):
+        raise click.BadParameter(f"'{season_label}' is not a season such as 2026-27", param_hint="'--season'")
+    elif cache_season is not None and season_label != cache_season:
+        raise click.ClickException(
+            f"--season {season_label} does not match the cache, which holds {cache_season} data. "
+            f"Leave out --season to use the cache's season."
+        )
+
+    if dry_run:
+        click.echo("DRY RUN: No changes will be made\n")
+    click.echo(f"Syncing with s3://{bucket}/{sync.remote_prefix(season_label)} (profile: {profile})\n")
+
+    try:
+        client = sync.make_client(profile)
+        plan = sync.plan_sync(sync.scan_local_cache(), sync.scan_remote(client, bucket, season_label))
+        transfers = sync.select_transfers(plan, mode, overwrite)
+
+        total = len(transfers.uploads) + len(transfers.downloads)
+        if not dry_run and total:
+            if mode == 'load' and transfers.overwritten:
+                safety_backup = storage.create_safety_backup(prefix="pre-sync")
+                click.echo(f"Created safety backup: {safety_backup}\n")
+            with click.progressbar(length=total, label="Copying files") as bar:
+                sync.execute_transfers(client, bucket, season_label, transfers,
+                                       progress=lambda path: bar.update(1))
+            click.echo()
+    except (BotoCoreError, ClientError) as e:
+        raise click.ClickException(f"S3 sync failed: {e}")
+
+    display.format_sync_report(plan, transfers, mode, dry_run)
+
+
+@cli.group('season', invoke_without_command=True)
+@click.pass_context
+def season_group(ctx):
+    """Show the season held in the cache, or start a new season.
+
+    The season comes from the cached bootstrap data. Commands that write to
+    the cache stop with an error if the new data is from a different season.
+
+    \b
+    Examples:
+      lig season                                # Show the cached season
+      lig season start-new-season --dry-run     # Preview moving it aside
+    """
+    if ctx.invoked_subcommand is not None:
+        return
+
+    cached = season.get_cache_season()
+    if cached is None:
+        click.echo("The cache has no season yet. The next fetch from the FPL API sets it.")
+    else:
+        click.echo(f"Cached season: {cached}")
+
+
+@season_group.command('start-new-season')
+@click.option('--dry-run', is_flag=True, help='Show what would be moved without making changes')
+def start_new_season_cmd(dry_run):
+    """Move the cached season's data aside, ready for a new season.
+
+    Moves cache, summaries, graphs, backups, exports and config from the data
+    directory into a folder named after the season, e.g. 2026-27/. The next
+    fetch from the FPL API then starts the new season with an empty cache.
+
+    League configs and avatars move too. Copy back any you want to keep.
+    Stops without moving anything if a destination folder already exists.
+    """
+    label, moves = season.plan_new_season()
+    data_dir = storage.get_data_dir()
+
+    if dry_run:
+        click.echo("DRY RUN: No changes will be made\n")
+    click.echo(f"{'Would move' if dry_run else 'Moving'} {label} data into {os.path.join(data_dir, label)}\n")
+    for source, destination in moves:
+        click.echo(f"  {os.path.relpath(source, data_dir)} → {os.path.relpath(destination, data_dir)}")
+
+    if not dry_run:
+        season.start_new_season(moves)
+        click.echo("\nDone. The next fetch from the FPL API sets the new season.")
 
 
 if __name__ == "__main__":

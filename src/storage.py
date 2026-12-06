@@ -113,7 +113,7 @@ def get_cache_path(gameweek: int, cache_type: str, league_id: Optional[int] = No
 
     Args:
         gameweek: Gameweek number
-        cache_type: Type of cache ('bootstrap', 'league', 'manager', or 'history')
+        cache_type: Type of cache ('bootstrap', 'live', 'league', 'manager', or 'history')
         league_id: League ID (required for 'league' type)
         manager_id: Manager ID (required for 'manager' and 'history' types)
 
@@ -125,6 +125,8 @@ def get_cache_path(gameweek: int, cache_type: str, league_id: Optional[int] = No
 
     if cache_type == "bootstrap":
         return os.path.join(cache_dir, "bootstrap.json")
+    elif cache_type == "live":
+        return os.path.join(cache_dir, "live.json")
     elif cache_type == "league":
         return os.path.join(cache_dir, f"league_{league_id}.json")
     elif cache_type == "manager":
@@ -480,9 +482,12 @@ def list_cached_gameweeks() -> List[int]:
     return sorted(gameweeks)
 
 
-def create_safety_backup() -> str:
+def create_safety_backup(prefix: str = "pre-import") -> str:
     """
-    Create timestamped safety backup of current cache before import.
+    Create timestamped safety backup of current cache before changing it.
+
+    Args:
+        prefix: Filename prefix (default: "pre-import")
 
     Returns:
         str: Path to created backup file
@@ -490,7 +495,7 @@ def create_safety_backup() -> str:
     Raises:
         FileNotFoundError: If cache directory doesn't exist or is empty
     """
-    backup_filename = generate_backup_filename(prefix="pre-import")
+    backup_filename = generate_backup_filename(prefix=prefix)
     backup_path = os.path.join(get_backups_dir(), backup_filename)
     return export_backup(backup_path)
 
