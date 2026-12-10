@@ -40,7 +40,7 @@ Anything else useful, such as chips close to expiring, or how something from las
 
 - Use only what the briefing says. Your own memory of players, clubs, results and managers is out of date.
 - Don't invent why someone made a decision, or what happened inside a match beyond what is listed.
-- Don't guess at a rivalry the briefing doesn't name.
+- The exception is long-standing football rivalries: use what you know, as well as the ones the briefing names.
 - Take sums and comparisons from the briefing rather than working them out.
 - When you group people together, check that what you say is true of every one of them.
 - Don't call something usual, early, late, rare or a first unless the briefing shows it.
