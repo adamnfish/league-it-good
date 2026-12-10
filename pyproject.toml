@@ -48,6 +48,7 @@ where = ["."]
 include = ["src*"]
 
 [tool.setuptools.package-data]
+"src" = ["notes_guide.md"]
 "src.graphs" = ["fonts/*.ttf", "fonts/*.txt", "example_config.toml"]
 
 [tool.pytest.ini_options]

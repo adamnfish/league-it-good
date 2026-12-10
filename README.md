@@ -139,10 +139,65 @@ lig graphs -l YOUR_LEAGUE_ID -g 1-20
 Charts read only from `~/.fpl-tools/cache/` — populate it with `lig fetch`
 or `lig gen` first.
 
+### Write-up notes
+
+`lig write` gives you notes to write your league's weekly message from: the
+winner and wooden spoon with their records and margins, how the captains went,
+the table, the best stories from each squad, how managers' clubs did, notable
+Premier League results and the next deadline.
+
+Set each manager's `team` in the league file to get the club section. The
+Premier League table and form are worked out from FPL's results, so they don't
+show points deductions. Rivalries are listed in `src/football.py`. It needs
+[Claude Code](https://claude.com/claude-code) installed and logged in, and uses
+your Claude subscription.
+
+```bash
+lig write -l <league-id> -g 14
+lig write -l <league-id> -g 14 --note "Manager sacked on Sunday"   # Add your own colour
+lig write -l <league-id> -g 14 --dry-run                           # See what Claude is given
+lig write -l <league-id> -g 14 --regenerate                        # Make the notes again from the cache
+lig write -l <league-id> -g 14 --regenerate --refetch              # Download first, then make them
+```
+
+The facts are worked out from FPL data and saved to
+`~/.fpl-tools/summaries/league_<id>_gw<N>_briefing.txt`. Claude is given them
+with `src/notes_guide.md`, and can't search the web or use any other tools.
+The deadline is not written by Claude: it is added from what FPL is publishing
+at the time, and left out if FPL can't be reached.
+
+The notes are saved to `~/.fpl-tools/writeups/<league-id>/gw<N>.txt`. Running
+`lig write` again shows them, until you pass `--regenerate`. The next gameweek
+reads to follow up what happened. Check them before relying on
+them, as Claude can get details wrong. Run `lig config edit` first, to say
+which manager you are.
+
+### League files
+
+Each league can have a file at `~/.fpl-tools/config/leagues/<league-id>.toml`,
+used by `lig graphs` and `lig write`. As well as display names, colours and
+avatars, it holds nicknames, the Premier League team each manager supports,
+notes, the league's tone and which manager is you. See
+`src/graphs/example_config.toml`.
+
+```bash
+lig config edit -l <league-id>                    # Open it, creating it if needed
+lig config show -l <league-id>                    # See what it says
+lig config avatar -l <league-id> Smithy me.jpg    # Set an avatar from any image
+```
+
+`lig config edit` also adds anyone who has joined the league.
+
+League files are set up afresh each season, as FPL gives leagues and managers
+new IDs. A new file ends with last season's files as comments, to copy from.
+Their avatars are in `~/.fpl-tools/<season>/config/avatars/`, and can be set
+again with `lig config avatar`.
+
 ### Syncing backups to S3
 
-`lig sync` keeps the cache in step with an S3 bucket, so several machines can
-share the same data.
+`lig sync` keeps the cache, `config/` (league files and avatars) and
+`writeups/` in step with an S3 bucket, so several machines can share the same
+data. `lig export` and `lig import` carry the same files.
 
 Deploy the bucket and IAM role once:
 
@@ -182,7 +237,8 @@ lig sync save         # Upload only
 lig sync load         # Download only
 ```
 
-Files are stored under `<season>/cache/` in the bucket. The season defaults to
+Files are stored under `<season>/` in the bucket, in `cache/`, `config/` and
+`writeups/`. The season defaults to
 the season held in the local cache. When the cache is empty, give it with
 `--season` or `LIG_SEASON` (e.g. `2026-27`). A season that doesn't match the
 cache is an error.
@@ -216,9 +272,8 @@ lig season start-new-season --dry-run    # Preview
 lig season start-new-season
 ```
 
-This moves `cache`, `summaries`, `graphs`, `backups`, `exports` and `config`
-into `~/.fpl-tools/<season>/`. League configs and avatars move too, so copy
-back any you want to keep.
+This moves `cache`, `summaries`, `graphs`, `backups`, `exports`, `config` and
+`writeups` into `~/.fpl-tools/<season>/`.
 
 ## Output
 

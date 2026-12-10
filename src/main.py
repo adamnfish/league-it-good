@@ -15,7 +15,7 @@ from pathlib import Path
 
 import click
 import requests
-from . import storage, fpl, analysis, display, season, stats, sync
+from . import storage, fpl, collect, display, season, stats, sync, league_files, writeup, writer, records
 
 
 class GroupedCommands(click.Group):
@@ -34,6 +34,7 @@ class GroupedCommands(click.Group):
         command_groups = {
             'FPL Commands': ['leagues', 'season', 'gen', 'fetch'],
             'Stats & Graphs': ['stats', 'graphs', 'graphs-config'],
+            'Write-ups': ['write', 'config'],
             'Backup Commands': ['backups', 'export', 'import', 'describe', 'sync']
         }
 
@@ -81,130 +82,20 @@ def cli(ctx):
 def generate_summary(league_id: int, gameweek: int) -> str:
     """
     Generate a comprehensive gameweek summary.
-    
-    Orchestrates the entire process of fetching data, analyzing it,
-    and formatting the output.
-    
+
     Args:
         league_id: FPL league ID
         gameweek: Gameweek number
-    
+
     Returns:
         str: Formatted gameweek summary
     """
-    print("🔄 Fetching league data...")
-    league_data = fpl.fetch_league_standings(league_id, gameweek)
-    if not league_data:
-        return "❌ Could not fetch league data"
-    
-    print("🔄 Fetching player database...")
-    bootstrap_data = fpl.fetch_bootstrap_data(gameweek)
-    if not bootstrap_data:
-        return "❌ Could not fetch player data"
+    try:
+        results = collect.collect_gameweek(league_id, gameweek)
+    except collect.CollectError as e:
+        return f"❌ {e}"
 
-    live_data = fpl.fetch_gameweek_live(gameweek)
-    if not live_data:
-        return "❌ Could not fetch player points"
-    player_points = fpl.get_player_points(live_data)
-    
-    league_name = league_data['league']['name']
-    standings = league_data['standings']['results']
-
-    # Correct each manager's gameweek score from the gameweek-pinned picks cache
-    # rather than trusting the standings' volatile event_total, and order the
-    # table by the corrected totals. Done before the analyses so that they list
-    # managers in this gameweek's league order, and before winner detection so
-    # the winner/streak and the displayed highest/lowest/average all use
-    # reliable scores.
-    for manager in standings:
-        fpl.fetch_manager_gameweek(manager['entry'], gameweek)
-    authoritative = fpl.load_gameweek_scores(league_id, gameweek)
-    if authoritative:
-        scores_by_entry = {r['entry']: r for r in authoritative}
-        for manager in standings:
-            record = scores_by_entry.get(manager['entry'])
-            if record:
-                manager['event_total'] = record['event_total']
-                manager['total'] = record['total']
-    standings.sort(key=lambda m: m['total'], reverse=True)
-
-    # Analyze captain choices
-    print("🔄 Fetching captain details...")
-    captain_choices = analysis.analyze_captain_choices(standings, gameweek, bootstrap_data, player_points)
-    
-    # Analyze bench and positions
-    print("🔄 Analyzing bench points and position stats...")
-    bench_position_data = analysis.analyze_bench_and_positions(standings, gameweek, bootstrap_data, player_points)
-    
-    # Analyze differential picks
-    print("🔄 Analyzing differential picks...")
-    best_differential = analysis.analyze_best_differential(standings, gameweek, bootstrap_data, player_points)
-
-    # Analyze team overload violations
-    print("🔄 Checking team overload violations...")
-    # Players' teams come from the bootstrap, so they are only right for the
-    # gameweek that was current when it was fetched
-    bootstrap_gameweek = fpl.get_bootstrap_gameweek(bootstrap_data)
-    if bootstrap_gameweek == gameweek:
-        team_overload = analysis.analyze_team_overload(standings, gameweek, bootstrap_data)
-    else:
-        team_overload = []
-        print(
-            f"⚠️  Skipping team overloads: the cached bootstrap data was fetched "
-            f"during GW{bootstrap_gameweek}, not GW{gameweek}, so players' teams may be wrong"
-        )
-
-    # Analyze transfers (if applicable)
-    transfer_stats = None
-    if gameweek > 1:
-        print("🔄 Analyzing transfers...")
-        transfer_stats = analysis.analyze_transfers(standings, gameweek, bootstrap_data, player_points)
-
-    # Analyze chip returns
-    print("🔄 Analyzing chip performance...")
-    chip_returns_data = analysis.analyze_chip_returns(standings, gameweek, bootstrap_data, player_points)
-
-    # Analyze chip availability
-    print("🔄 Checking chip availability...")
-    chip_availability = analysis.analyze_chip_availability(standings, gameweek, bootstrap_data)
-
-    # Derive position changes from the reliable cumulative totals.
-    # calculate_proper_ranks assumes its input is sorted by total desc, and the
-    # previous week's totals come from the same gameweek-pinned picks cache.
-    previous_records = None
-    if gameweek > 1:
-        previous_records = fpl.load_gameweek_scores(league_id, gameweek - 1)
-        if previous_records:
-            previous_records.sort(key=lambda m: m['total'], reverse=True)
-    position_changes = analysis.calculate_position_changes(standings, previous_records)
-
-    # Identify current gameweek winner(s)
-    highest_score_points = max(standings, key=lambda x: x['event_total'])['event_total']
-    current_winners = [m for m in standings if m['event_total'] == highest_score_points]
-
-    # Analyze winning streak
-    print("🔄 Checking for winning streaks...")
-    winning_streak = analysis.analyze_winning_streak(current_winners, league_id, gameweek)
-
-    # Generate formatted summary
-    summary = display.format_gameweek_summary(
-        league_name=league_name,
-        gameweek=gameweek,
-        standings=standings,
-        position_changes=position_changes,
-        captain_choices=captain_choices,
-        bench_stats=bench_position_data['bench_stats'],
-        position_leaders=bench_position_data['position_leaders'],
-        best_differential=best_differential,
-        team_overload=team_overload,
-        transfer_stats=transfer_stats,
-        chip_returns=chip_returns_data['chip_returns'],
-        chip_returns_skipped=chip_returns_data['skipped_managers'],
-        chip_availability=chip_availability,
-        winning_streak=winning_streak
-    )
-    
-    return summary
+    return display.format_gameweek_summary(**results)
 
 
 @cli.command()
@@ -220,6 +111,66 @@ def gen(league_id, gameweek):
     # Save to file
     output_file = storage.save_summary(summary, league_id, gameweek)
     print(f"\n💾 Summary saved to '{output_file}'")
+
+
+@cli.command('write')
+@click.option('--league-id', '-l', type=int, required=True, help='FPL league ID')
+@click.option('--gameweek', '-g', type=int, required=True, help='Gameweek number')
+@click.option('--note', '-n', 'notes', multiple=True,
+              help='Something about this week to include. Can be given more than once.')
+@click.option('--dry-run', is_flag=True, help="Save what Claude would be given, without calling it")
+@click.option('--model', default='opus', show_default=True, help='Claude model to write with')
+@click.option('--regenerate', is_flag=True, help="Make the notes again, replacing this gameweek's")
+@click.option('--refetch', is_flag=True, help='Download the gameweek from FPL again instead of using the cache')
+def write_cmd(league_id, gameweek, notes, dry_run, model, regenerate, refetch):
+    """Make notes for writing the gameweek's message to the league.
+
+    The notes are saved as the gameweek's record, which next week's notes
+    can follow up. Once saved, they are shown again until you pass
+    --regenerate.
+    """
+    record = records.record_path(league_id, gameweek)
+    if record.exists() and not (regenerate or dry_run):
+        click.echo(records.load_record(league_id, gameweek))
+        click.echo(f"📁 These are the saved notes from '{record}', so nothing new was made.")
+        if notes or refetch:
+            click.echo("   --note and --refetch only take effect when the notes are made again.")
+        click.echo(f"   To make them again: lig write -l {league_id} -g {gameweek} --regenerate")
+        return
+
+    if refetch:
+        try:
+            if not fpl.refetch(gameweek):
+                click.echo(f"⚠️  GW{gameweek} isn't the current gameweek, so its cached league standings "
+                           "and player data are kept: FPL only serves today's")
+        except requests.exceptions.RequestException as e:
+            raise click.ClickException(f"Could not reach FPL: {e}")
+
+    try:
+        text = writeup.build(league_id, gameweek, notes)
+    except collect.CollectError as e:
+        raise click.ClickException(str(e))
+
+    output = Path(storage.get_data_dir()) / "summaries" / f"league_{league_id}_gw{gameweek}_briefing.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(text, encoding="utf-8")
+    click.echo(f"\n💾 Briefing saved to '{output}'")
+    if dry_run:
+        return
+
+    click.echo("✍️  Asking Claude for notes...")
+    try:
+        message = writer.write_notes(text, model)
+    except writer.WriterError as e:
+        raise click.ClickException(str(e))
+
+    deadline = writeup.next_deadline()
+    if deadline:
+        message = f"{message}\n\n{deadline}"
+    records.save_record(message, league_id, gameweek)
+    click.echo("\n" + "=" * 50)
+    click.echo(message)
+    click.echo(f"\n💾 Notes saved to '{record}'")
 
 
 @cli.command('stats')
@@ -283,14 +234,6 @@ def stats_cmd(league_id, gameweek_range):
         print(f"❌ Error generating stats: {e}")
         import traceback
         traceback.print_exc()
-
-
-# Stub config colour palette — keep in sync with example_config.toml.
-_GRAPHS_CONFIG_COLOURS = (
-    "#e63946", "#457b9d", "#2a9d8f", "#e9c46a",
-    "#f4a261", "#a8dadc", "#c77dff", "#06d6a0",
-    "#ef476f", "#ffd166", "#118ab2", "#8ecae6",
-)
 
 
 def _list_charts() -> None:
@@ -400,6 +343,107 @@ def graphs_cmd(ctx, league_id, gameweeks, config_dir, output_dir,
     click.echo(f"\n  Done! Output: {output_path}")
 
 
+def _league_members(league_id, gameweek=None):
+    """League name and managers' FPL names from cached data, by default the latest."""
+    available = stats.get_available_gameweeks(league_id)
+    if not available:
+        raise click.ClickException(
+            f"No cached data found for league {league_id}. "
+            f"Run 'lig fetch -l {league_id} -g <n>' first."
+        )
+    gw_data = stats.load_gameweek_data(league_id, gameweek or available[-1]) or {}
+    league_data = gw_data.get("league_data", {})
+    standings = league_data.get("standings", {}).get("results", [])
+    if not standings:
+        raise click.ClickException(f"No managers found for league {league_id}.")
+    name = league_data.get("league", {}).get("name", f"League {league_id}")
+    return name, [m.get("player_name", "") for m in standings]
+
+
+def _load_league_file(league_id):
+    from .graphs.config import load_league_config, ConfigError
+    try:
+        return load_league_config(Path(storage.get_config_dir()), league_id)
+    except ConfigError as e:
+        raise click.ClickException(str(e))
+
+
+@cli.group('config')
+def config_group():
+    """Manage league files: nicknames, avatars and write-up notes."""
+
+
+@config_group.command('show')
+@click.option('--league-id', '-l', type=int, required=True, help='FPL league ID.')
+def config_show_cmd(league_id):
+    """Show what the league file says about each manager."""
+    config = _load_league_file(league_id)
+    click.echo(f"{league_files.league_file_path(league_id)}\n")
+    click.echo(f"League: {config.name or league_id}")
+    click.echo(f"Author: {config.author or '(not set)'}")
+    click.echo(f"Tone:   {config.tone or '(not set)'}\n")
+    for manager in config.managers:
+        details = [manager.fpl_name, f"shown as {manager.display_name}"]
+        if manager.nicknames:
+            details.append("nicknames: " + ", ".join(manager.nicknames))
+        if manager.team:
+            details.append(f"supports {manager.team}")
+        details.append("avatar" if manager.avatar_path else "no avatar")
+        click.echo(" | ".join(details))
+        if manager.notes:
+            click.echo(f"    {manager.notes}")
+
+
+@config_group.command('edit')
+@click.option('--league-id', '-l', type=int, required=True, help='FPL league ID.')
+def config_edit_cmd(league_id):
+    """Open a league file in your editor, creating it if needed.
+
+    New members of the league are added first, without changing existing
+    entries. A new file ends with last season's league files as comments, to
+    copy details from.
+    """
+    path = league_files.league_file_path(league_id)
+    try:
+        if not path.exists():
+            league_files.create(league_id, *_league_members(league_id))
+            click.echo(f"Created {path}")
+            previous = league_files.previous_season_files()
+            for old_path in previous:
+                click.echo(f"\nLast season's league config, {old_path}:\n")
+                click.echo(old_path.read_text(encoding="utf-8"))
+            if previous:
+                click.echo("These are also copied to the end of the new file, as comments")
+            else:
+                click.echo("No league files from an earlier season on this machine")
+        else:
+            added = league_files.add_missing(league_id, _league_members(league_id)[1])
+            if added:
+                click.echo(f"Added: {', '.join(added)}")
+    except league_files.LeagueFileError as e:
+        click.echo(f"Warning: {e}")
+    click.edit(filename=str(path))
+    _load_league_file(league_id)
+
+
+@config_group.command('avatar')
+@click.option('--league-id', '-l', type=int, required=True, help='FPL league ID.')
+@click.argument('manager')
+@click.argument('image', type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def config_avatar_cmd(league_id, manager, image):
+    """Set a manager's avatar from an image file.
+
+    MANAGER is an FPL name, display name or nickname.
+    """
+    config = _load_league_file(league_id)
+    try:
+        found = league_files.find_manager(config, manager)
+        target = league_files.set_avatar(league_id, found.fpl_name, image)
+    except league_files.LeagueFileError as e:
+        raise click.ClickException(str(e))
+    click.echo(f"Set {found.fpl_name}'s avatar to {target}")
+
+
 @cli.command('graphs-config')
 @click.option('--league-id', '-l', type=int, required=True, help='FPL league ID.')
 @click.option('--gameweek', '-g', type=int, default=None,
@@ -430,21 +474,12 @@ def graphs_config_cmd(league_id, gameweek, output_file, force):
             f"Available: {', '.join(str(g) for g in available)}"
         )
 
-    gw_data = stats.load_gameweek_data(league_id, gw)
-    if not gw_data:
-        raise click.ClickException(f"Failed to read cached data for GW{gw}.")
-
-    league_block = gw_data.get("league_data", {}).get("league", {})
-    standings = gw_data.get("league_data", {}).get("standings", {}).get("results", [])
-    if not standings:
-        raise click.ClickException(f"No managers found in cached GW{gw} standings.")
-
-    api_league_name = league_block.get("name", f"League {league_id}")
+    league_name, fpl_names = _league_members(league_id, gw)
 
     if output_file:
         output_path = Path(output_file)
     else:
-        output_path = Path(storage.get_config_dir()) / "leagues" / f"{league_id}.toml"
+        output_path = league_files.league_file_path(league_id)
 
     if output_path.exists() and not force:
         raise click.ClickException(
@@ -452,37 +487,9 @@ def graphs_config_cmd(league_id, gameweek, output_file, force):
             f"Pass --force to overwrite."
         )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    lines = [
-        "# League graph config — generated by `lig graphs-config`.",
-        "# Edit display_name, colour, and avatar to taste before running `lig graphs`.",
-        "",
-        "[league]",
-        f"id = {league_id}",
-        f'name = "{api_league_name}"',
-        "",
-    ]
-    for i, manager in enumerate(standings):
-        fpl_name = manager.get("player_name", "")
-        display_name = fpl_name.split()[0] if fpl_name else f"Manager{i + 1}"
-        colour = _GRAPHS_CONFIG_COLOURS[i % len(_GRAPHS_CONFIG_COLOURS)]
-        avatar_slug = display_name.lower().replace(" ", "_")
-        # TOML strings need double-quote escaping; FPL names are usually plain ASCII.
-        escaped_fpl_name = fpl_name.replace('"', '\\"')
-        escaped_display = display_name.replace('"', '\\"')
-        lines.extend([
-            "[[managers]]",
-            f'fpl_name = "{escaped_fpl_name}"',
-            f'display_name = "{escaped_display}"',
-            f'colour = "{colour}"',
-            f'# avatar = "avatars/{avatar_slug}.png"',
-            "",
-        ])
-
-    output_path.write_text("\n".join(lines), encoding="utf-8")
+    league_files.create(league_id, league_name, fpl_names, output_path)
     click.echo(f"Wrote stub config to {output_path}")
-    click.echo(f"  Managers: {len(standings)}")
+    click.echo(f"  Managers: {len(fpl_names)}")
     click.echo(f"  Edit it then run: lig graphs -l {league_id}")
 
 
@@ -707,7 +714,7 @@ def backups_cmd():
 @cli.command()
 @click.argument('path', required=False, default=None)
 def export(path):
-    """Export cache to a backup archive file.
+    """Export the cache, config and write-ups to a backup archive file.
 
     Creates a timestamped backup archive in the backups directory by default.
     Optionally specify a custom path for the backup file.
@@ -778,11 +785,13 @@ def import_backup_cmd(backup_name, use_full_path, dry_run):
         if dry_run:
             print("Summary:")
             print(f"↓ Would import: {import_result['total_imported']} league/gameweek combinations")
+            print(f"↓ Would import: {len(import_result['user_files'])} config and write-up file(s)")
             print(f"- Would skip: {import_result['total_skipped']} combinations (already exist)")
             print("\nRun without --dry-run to perform import")
         else:
             print("Summary:")
             print(f"↓ Total imported: {import_result['total_imported']} league/gameweek combinations ({import_result['file_count']} files)")
+            print(f"↓ Imported: {len(import_result['user_files'])} config and write-up file(s)")
             print(f"- Total skipped: {import_result['total_skipped']} combinations (already exist)")
 
     except season.SeasonError:
@@ -839,7 +848,7 @@ def describe(backup_name, use_full_path):
 @click.option('--season', '-s', 'season_label', envvar='LIG_SEASON', default=None,
               help="Season folder in the bucket, e.g. 2026-27 (env: LIG_SEASON, default: the cache's season)")
 def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
-    """Sync the cache with an S3 bucket.
+    """Sync the cache, config and write-ups with an S3 bucket.
 
     With no MODE, copies files that exist on only one side, in both
     directions. 'save' only uploads and 'load' only downloads.
@@ -882,7 +891,7 @@ def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
 
     try:
         client = sync.make_client(profile)
-        plan = sync.plan_sync(sync.scan_local_cache(), sync.scan_remote(client, bucket, season_label))
+        plan = sync.plan_sync(sync.scan_local(), sync.scan_remote(client, bucket, season_label))
         transfers = sync.select_transfers(plan, mode, overwrite)
 
         total = len(transfers.uploads) + len(transfers.downloads)
@@ -928,11 +937,11 @@ def season_group(ctx):
 def start_new_season_cmd(dry_run):
     """Move the cached season's data aside, ready for a new season.
 
-    Moves cache, summaries, graphs, backups, exports and config from the data
+    Moves cache, summaries, graphs, backups, exports, config and writeups from the data
     directory into a folder named after the season, e.g. 2026-27/. The next
     fetch from the FPL API then starts the new season with an empty cache.
 
-    League configs and avatars move too. Copy back any you want to keep.
+    League configs, avatars and write-ups move too.
     Stops without moving anything if a destination folder already exists.
     """
     label, moves = season.plan_new_season()

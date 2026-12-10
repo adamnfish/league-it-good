@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import storage
 
 # Directories in the data directory that belong to a season
-SEASON_DIRS = ("cache", "summaries", "graphs", "backups", "exports", "config")
+SEASON_DIRS = ("cache", "summaries", "graphs", "backups", "exports", "config", "writeups")
 
 _SEASON_LABEL = re.compile(r"^\d{4}-\d{2}$")
 _GAMEWEEK_DIR = re.compile(r"^gw(\d+)$")

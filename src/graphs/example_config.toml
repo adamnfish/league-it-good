@@ -7,6 +7,10 @@
 [league]
 id = 12345
 name = "Our League"  # optional — overrides the FPL API league name on charts
+# The rest of [league] is optional, and used by `lig write`
+author = "Adam Smith"                    # your FPL name: write-ups are written as you
+tone = "Friendly, a bit of ribbing"
+notes = "We all work together"
 
 # One [[managers]] entry per manager.
 # Managers not listed here will still appear on charts but with a generic
@@ -17,6 +21,9 @@ fpl_name = "Adam Smith"       # exact match to FPL API player_name
 display_name = "Adam"        # short name shown on chart axes
 avatar = "avatars/adam.png"  # relative to config/ directory, optional
 colour = "#e63946"
+nicknames = ["Smithy"]       # optional
+team = "Arsenal"             # optional — Premier League team supported
+notes = "Always late"        # optional
 
 [[managers]]
 fpl_name = "Dave Jones"

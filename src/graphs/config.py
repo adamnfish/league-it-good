@@ -44,6 +44,11 @@ class ManagerConfig:
     avatar_path: Optional[Path] = field(default=None)
     """Absolute path to the avatar image file, or None if not configured / not found."""
 
+    nicknames: tuple[str, ...] = ()
+    team: Optional[str] = None
+    """Premier League team the manager supports."""
+    notes: Optional[str] = None
+
     @property
     def initials(self) -> str:
         """Up to two initials from display_name, used as avatar fallback."""
@@ -59,6 +64,11 @@ class LeagueConfig:
     managers: list[ManagerConfig]
     name: Optional[str] = field(default=None)
     """Optional display name override. Falls back to the name from the FPL API."""
+
+    author: Optional[str] = None
+    """FPL name of the manager that write-ups are written as."""
+    tone: Optional[str] = None
+    notes: Optional[str] = None
 
     def get_manager(self, fpl_name: str) -> Optional[ManagerConfig]:
         """
@@ -129,6 +139,15 @@ def _resolve_avatar(
     return avatar_path
 
 
+def _optional_string(raw: dict, field_name: str, context: str) -> Optional[str]:
+    value = raw.get(field_name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"'{field_name}' must be a string for {context}.")
+    return value.strip() or None
+
+
 def _parse_manager(raw: dict, config_dir: Path, index: int) -> ManagerConfig:
     """Parse and validate a single [[managers]] entry."""
     context = f"manager at index {index}"
@@ -151,7 +170,14 @@ def _parse_manager(raw: dict, config_dir: Path, index: int) -> ManagerConfig:
     colour = _validate_hex_colour(raw["colour"], context=f"'{fpl_name}'")
     avatar_path = _resolve_avatar(raw.get("avatar"), config_dir, fpl_name)
 
+    nicknames = raw.get("nicknames", [])
+    if not isinstance(nicknames, list) or not all(isinstance(n, str) for n in nicknames):
+        raise ConfigError(f"'nicknames' must be a list of strings for '{fpl_name}'.")
+
     return ManagerConfig(
+        nicknames=tuple(n.strip() for n in nicknames if n.strip()),
+        team=_optional_string(raw, "team", f"'{fpl_name}'"),
+        notes=_optional_string(raw, "notes", f"'{fpl_name}'"),
         fpl_name=fpl_name,
         display_name=display_name,
         colour=colour,
@@ -184,7 +210,7 @@ def load_league_config(config_dir: Path, league_id: int) -> LeagueConfig:
         raise ConfigError(
             f"No config file found for league {league_id}.\n"
             f"Expected: {config_path}\n"
-            f"Generate one with: lig graphs-config -l {league_id}\n"
+            f"Generate one with: lig config edit -l {league_id}\n"
             f"(or copy the template at src/graphs/example_config.toml)"
         )
 
@@ -242,4 +268,7 @@ def load_league_config(config_dir: Path, league_id: int) -> LeagueConfig:
         id=league_id,
         name=league_section.get("name"),
         managers=managers,
+        author=_optional_string(league_section, "author", "[league]"),
+        tone=_optional_string(league_section, "tone", "[league]"),
+        notes=_optional_string(league_section, "notes", "[league]"),
     )

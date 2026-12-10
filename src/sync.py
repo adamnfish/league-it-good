@@ -1,13 +1,18 @@
 """
 Sync Module - S3 Backup Sync
 
-Merges the local cache with a copy held in an S3 bucket:
+Merges the local cache and user files with a copy held in an S3 bucket:
 - Scans both sides and compares files by MD5
 - Copies files that exist on only one side
 - Reports files whose contents differ, and replaces them only when asked
 
-S3 keys mirror the local cache under a season prefix:
+S3 keys mirror the data directory under a season prefix:
     <season>/cache/gw<N>/<file>.json
+    <season>/config/...
+    <season>/writeups/...
+
+Plans list cache files relative to the cache directory ("gw1/bootstrap.json")
+and user files relative to the data directory ("config/leagues/1.toml").
 """
 
 import hashlib
@@ -59,8 +64,31 @@ def _md5(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
 
 
+def _remote_key(season: str, path: str) -> str:
+    if storage.is_user_path(path):
+        return f"{season}/{path}"
+    return remote_prefix(season) + path
+
+
 def _local_path(path: str) -> str:
-    return os.path.join(storage.get_data_dir(), "cache", *path.split("/"))
+    parts = path.split("/")
+    if not storage.is_user_path(path):
+        parts = ["cache", *parts]
+    return os.path.join(storage.get_data_dir(), *parts)
+
+
+def scan_local() -> Dict[str, str]:
+    """
+    Hash every local file that sync covers.
+
+    Returns:
+        dict: Path to MD5 hex, for cache files and user files
+    """
+    files = scan_local_cache()
+    for path in storage.list_user_files():
+        with open(_local_path(path), "rb") as f:
+            files[path] = _md5(f.read())
+    return files
 
 
 def scan_local_cache() -> Dict[str, str]:
@@ -91,7 +119,7 @@ def scan_local_cache() -> Dict[str, str]:
 
 def scan_remote(client, bucket: str, season: str) -> Dict[str, str]:
     """
-    Hash every cache file stored in S3 for a season.
+    Hash every cache and user file stored in S3 for a season.
 
     Uses the object ETag, which is the MD5 of the contents for objects uploaded
     in a single part. Objects uploaded in multiple parts are downloaded and hashed.
@@ -102,15 +130,19 @@ def scan_remote(client, bucket: str, season: str) -> Dict[str, str]:
         season: Season label
 
     Returns:
-        dict: Path relative to the cache directory to MD5 hex
+        dict: Path to MD5 hex, in the same form as scan_local()
     """
-    prefix = remote_prefix(season)
+    prefix = f"{season}/"
     files = {}
     paginator = client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             path = obj["Key"][len(prefix):]
-            if not is_cache_path(path):
+            if path.startswith("cache/"):
+                path = path[len("cache/"):]
+                if not is_cache_path(path):
+                    continue
+            elif not storage.is_user_path(path):
                 continue
             etag = obj["ETag"].strip('"')
             if "-" in etag:
@@ -125,7 +157,7 @@ def plan_sync(local: Dict[str, str], remote: Dict[str, str]) -> SyncPlan:
     Compare local and remote file hashes.
 
     Args:
-        local: Output of scan_local_cache()
+        local: Output of scan_local()
         remote: Output of scan_remote()
 
     Returns:
@@ -186,19 +218,19 @@ def select_transfers(plan: SyncPlan, mode: str, overwrite: bool = False) -> Tran
 
 
 def upload_file(client, bucket: str, season: str, path: str) -> None:
-    """Upload one cache file, given as a path relative to the cache directory."""
+    """Upload one file, given as a path from a sync plan."""
     with open(_local_path(path), "rb") as f:
         client.put_object(
             Bucket=bucket,
-            Key=remote_prefix(season) + path,
+            Key=_remote_key(season, path),
             Body=f.read(),
-            ContentType="application/json",
+            ContentType="application/json" if path.endswith(".json") else "application/octet-stream",
         )
 
 
 def download_file(client, bucket: str, season: str, path: str) -> None:
-    """Download one cache file, given as a path relative to the cache directory."""
-    body = client.get_object(Bucket=bucket, Key=remote_prefix(season) + path)["Body"].read()
+    """Download one file, given as a path from a sync plan."""
+    body = client.get_object(Bucket=bucket, Key=_remote_key(season, path))["Body"].read()
     dest = _local_path(path)
     dest_dir = os.path.dirname(dest)
     os.makedirs(dest_dir, exist_ok=True)
