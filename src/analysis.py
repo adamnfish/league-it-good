@@ -286,14 +286,14 @@ def analyze_transfers(standings: list, gameweek: int, bootstrap_data: Dict[Any, 
             player_data = fpl.get_player_by_id(player_id, bootstrap_data)
             if player_data:
                 points = player_points.get(player_id, 0)
-                # Check if player was in starting XI (not bench)
+                # Count the player's base points if they scored for the manager,
+                # whether in the starting XI or via bench boost, ignoring captaincy
                 for pick in current_data['picks']:
                     if pick['element'] == player_id and pick['multiplier'] > 0:
-                        new_player_points += points * pick['multiplier']
+                        new_player_points += points
                         new_player_details.append({
                             'name': fpl.get_player_name(player_id, bootstrap_data),
-                            'points': points,
-                            'multiplier': pick['multiplier']
+                            'points': points
                         })
                         break
         
@@ -634,16 +634,15 @@ def analyze_chip_returns(standings: list, gameweek: int, bootstrap_data: Dict[An
             previous_players = {pick['element'] for pick in previous_data['picks']}
             new_players = current_players - previous_players
 
-            # Calculate points from new players (only counting starting XI)
+            # Calculate base points from new players who scored for the manager,
+            # ignoring captaincy
             new_player_points = 0
             for player_id in new_players:
                 player_data = fpl.get_player_by_id(player_id, bootstrap_data)
                 if player_data:
-                    # Check if player was in starting XI (multiplier > 0)
                     for pick in manager_data['picks']:
                         if pick['element'] == player_id and pick['multiplier'] > 0:
-                            # Count points with multiplier (for captains)
-                            new_player_points += player_points.get(player_id, 0) * pick['multiplier']
+                            new_player_points += player_points.get(player_id, 0)
                             break
 
             chip_type = 'wildcard' if active_chip == 'wildcard' else 'free_hit'
