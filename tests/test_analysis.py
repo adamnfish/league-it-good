@@ -146,3 +146,58 @@ def test_get_bootstrap_gameweek_is_the_current_gameweek():
 def test_get_bootstrap_gameweek_before_the_season_starts():
     bootstrap = {'events': [{'id': 1, 'is_current': False}]}
     assert analysis.fpl.get_bootstrap_gameweek(bootstrap) is None
+
+
+def gameweek_data(active_chip, picks, transfers=1, cost=0) -> dict:
+    return {
+        'active_chip': active_chip,
+        'picks': picks,
+        'entry_history': {'event_transfers': transfers, 'event_transfers_cost': cost},
+    }
+
+
+def test_new_signings_score_base_points_without_captaincy():
+    """A captained signing counts once, a benched one not at all."""
+    current = {
+        1: gameweek_data(None, [
+            {'element': 10, 'position': 1, 'multiplier': 2},
+            {'element': 20, 'position': 12, 'multiplier': 0},
+        ], transfers=2),
+        2: gameweek_data('3xc', [
+            {'element': 20, 'position': 1, 'multiplier': 3},
+        ]),
+    }
+    previous = {1: gameweek_data(None, []), 2: gameweek_data(None, [])}
+
+    with patch.object(analysis.fpl, 'fetch_manager_gameweek', lambda entry, gw: current[entry]), \
+         patch.object(analysis.fpl, 'load_previous_gameweek_data', lambda entry, gw: previous[entry]):
+        stats = analysis.analyze_transfers(STANDINGS, 5, PLAYERS_BOOTSTRAP, {10: 6, 20: 17})
+
+    assert [(s['manager'], s['new_player_points']) for s in stats] == [
+        ('Adam Smith', 6),
+        ('Dave Jones', 17),
+    ]
+
+
+def test_wildcard_returns_count_bench_boost_but_not_captaincy():
+    current = {
+        1: gameweek_data('wildcard', [
+            {'element': 10, 'position': 1, 'multiplier': 2},
+            {'element': 20, 'position': 12, 'multiplier': 0},
+        ], transfers=0),
+        2: gameweek_data('bboost', [
+            {'element': 20, 'position': 12, 'multiplier': 1},
+        ]),
+    }
+    previous = {1: gameweek_data(None, []), 2: gameweek_data(None, [])}
+
+    with patch.object(analysis.fpl, 'fetch_manager_gameweek', lambda entry, gw: current[entry]), \
+         patch.object(analysis.fpl, 'load_previous_gameweek_data', lambda entry, gw: previous[entry]):
+        stats = analysis.analyze_transfers(STANDINGS, 5, PLAYERS_BOOTSTRAP, {10: 6, 20: 17})
+        chips = analysis.analyze_chip_returns(STANDINGS, 5, PLAYERS_BOOTSTRAP, {10: 6, 20: 17})
+
+    assert [(s['manager'], s['new_player_points']) for s in stats] == [
+        ('Adam Smith', 6),
+        ('Dave Jones', 17),
+    ]
+    assert chips['chip_returns']['wildcard'] == [{'manager': 'Adam Smith', 'points': 6}]
