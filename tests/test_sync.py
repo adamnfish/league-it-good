@@ -144,7 +144,9 @@ def test_scan_remote_only_reads_this_seasons_cache():
     client = FakeS3({
         remote_key("gw1/bootstrap.json"): data,
         "2025-26/cache/gw1/bootstrap.json": data,
-        f"{SEASON}/config/leagues/1.toml": b"[league]",
+        f"{SEASON}/other/1.toml": b"[league]",
+        f"{SEASON}/config/.hidden": b"no",
+        f"{SEASON}/config/../escape": b"no",
         remote_key("gw1/nested/bootstrap.json"): data,
     })
 
@@ -214,6 +216,36 @@ def test_download_leaves_no_temporary_files(data_dir, client):
     assert sorted(p.name for p in (data_dir / "cache" / "gw1").iterdir()) == [
         "bootstrap.json", "league_1.json", "manager_1.json",
     ]
+
+
+def test_user_files_sync_both_ways(data_dir):
+    local = data_dir / "config" / "leagues" / "1.toml"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"[league]")
+    (local.parent / ".1.toml.swp").write_bytes(b"swap")
+    client = FakeS3({f"{SEASON}/writeups/1/gw1.txt": b"Hello"})
+    plan = sync.plan_sync(sync.scan_local(), sync.scan_remote(client, BUCKET, SEASON))
+
+    sync.execute_transfers(client, BUCKET, SEASON, sync.select_transfers(plan, "both"))
+
+    assert client.puts == [f"{SEASON}/config/leagues/1.toml"]
+    assert (data_dir / "writeups" / "1" / "gw1.txt").read_bytes() == b"Hello"
+
+
+def test_export_and_import_carry_user_files(data_dir):
+    write_local(data_dir, "gw1/league_1.json", content({"league": {"name": "Test"}}))
+    record = data_dir / "writeups" / "1" / "gw1.txt"
+    record.parent.mkdir(parents=True)
+    record.write_text("original")
+    archive = storage.export_backup(str(data_dir / "backup.zip"))
+
+    record.write_text("edited")
+    assert storage.import_backup(archive)["user_files"] == []
+    assert record.read_text() == "edited"
+
+    record.unlink()
+    assert storage.import_backup(archive)["user_files"] == ["writeups/1/gw1.txt"]
+    assert record.read_text() == "original"
 
 
 def invoke(*args: str):

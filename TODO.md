@@ -11,7 +11,7 @@
   - Update help text and documentation accordingly
   - Also created `lig describe` command for inspecting backup contents
 - [x] **S3 sync** - `lig sync` merges the cache with an S3 bucket, set up by `cloudformation/league-it-good-backups.yaml`
-- [ ] **Sync config** - Include `config/` (league TOML files and avatars) in `lig sync`
+- [x] **Sync config** - Include `config/` (league TOML files and avatars) and `writeups/` in `lig sync`, `export` and `import`
 - [x] **Seasons** - Detect the cache's season from bootstrap data, stop writes from a different season, and add `lig season start-new-season` to move a season's data aside
 - [ ] **Season argument for reading** - Add `--season` to commands that read cached data (`leagues`, `stats`, `graphs`), reading from `~/.fpl-tools/<season>/`
 

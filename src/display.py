@@ -831,34 +831,39 @@ def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> N
     """
     all_paths = plan.local_only + plan.remote_only + plan.identical + plan.conflicts
     if not all_paths:
-        print("No cache files found locally or in S3")
+        print("No files to sync found locally or in S3")
         return
 
-    def gameweek(path: str) -> int:
-        return int(path.split('/')[0][2:])
+    # Cache files are grouped by gameweek, then config and write-ups by directory
+    def group(path: str) -> tuple:
+        top = path.split('/')[0]
+        if top.startswith('gw'):
+            return (0, int(top[2:]))
+        return (1, top)
 
-    def count(paths: List[str], gw: int) -> int:
-        return sum(1 for path in paths if gameweek(path) == gw)
+    def count(paths: List[str], key: tuple) -> int:
+        return sum(1 for path in paths if group(path) == key)
 
     overwrite_arrow = '↑' if mode == 'save' else '↓'
 
     print("=" * 80)
-    print(f"{'GW':<5} {'↑ Up':>6} {'↓ Down':>7} {'= Same':>7}  Differs")
+    print(f"{'GW':<8} {'↑ Up':>6} {'↓ Down':>7} {'= Same':>7}  Differs")
     print("-" * 80)
 
-    for gw in sorted({gameweek(path) for path in all_paths}):
+    for key in sorted({group(path) for path in all_paths}):
         conflicts = []
         for path in plan.conflicts:
-            if gameweek(path) == gw:
-                name = path.split('/')[1]
+            if group(path) == key:
+                name = path.split('/', 1)[1]
                 if path in transfers.overwritten:
                     name = f"{name} {overwrite_arrow}"
                 conflicts.append(click.style(name, fg='yellow'))
 
-        up = count(transfers.uploads, gw)
-        down = count(transfers.downloads, gw)
-        same = count(plan.identical, gw)
-        print(f"{'GW' + str(gw):<5} {up:>6} {down:>7} {same:>7}  {', '.join(conflicts)}")
+        up = count(transfers.uploads, key)
+        down = count(transfers.downloads, key)
+        same = count(plan.identical, key)
+        label = f"GW{key[1]}" if key[0] == 0 else key[1]
+        print(f"{label:<8} {up:>6} {down:>7} {same:>7}  {', '.join(conflicts)}")
 
     print()
     print("Summary:")
@@ -869,7 +874,7 @@ def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> N
     if mode == 'save' and plan.remote_only:
         print(f"- Not downloaded: {len(plan.remote_only)} file(s) only in S3 (run 'lig sync load' to fetch them)")
     if mode == 'load' and plan.local_only:
-        print(f"- Not uploaded: {len(plan.local_only)} file(s) only in the local cache (run 'lig sync save' to upload them)")
+        print(f"- Not uploaded: {len(plan.local_only)} file(s) only on this machine (run 'lig sync save' to upload them)")
 
     if transfers.overwritten:
         where = "S3" if mode == 'save' else "the local cache"
@@ -879,7 +884,7 @@ def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> N
     if transfers.skipped_conflicts:
         print()
         print(click.style(
-            f"! {len(transfers.skipped_conflicts)} file(s) differ between the local cache and S3 "
+            f"! {len(transfers.skipped_conflicts)} file(s) differ between this machine and S3 "
             f"and were left unchanged.", fg='yellow'))
         print("  To keep the local copies: lig sync save --overwrite")
         print("  To keep the S3 copies:    lig sync load --overwrite")

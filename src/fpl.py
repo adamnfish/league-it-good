@@ -11,6 +11,7 @@ This module knows about FPL data structures but has no caching logic
 (delegates to storage module) and no analysis logic (delegates to analysis module).
 """
 
+import os
 import requests
 from typing import Optional, Dict, Any
 from . import season, storage
@@ -54,6 +55,46 @@ def check_live_season() -> None:
     _live_season_checked = True
 
 
+# Set by refetch(): the cache directory to download again, the files in it to
+# keep, and those already downloaded again this run
+_refetch_dir: Optional[str] = None
+_refetch_keeps: tuple = ()
+_refetched: set = set()
+
+
+def refetch(gameweek: int) -> bool:
+    """
+    Download a gameweek's data again, once, instead of reading its cache.
+
+    The API only serves current league standings and bootstrap data, so for any
+    gameweek but the current one the cached copies of those are kept.
+
+    Args:
+        gameweek: Gameweek number
+
+    Returns:
+        bool: True if the gameweek is current, so everything is downloaded again
+
+    Raises:
+        requests.exceptions.RequestException: If the current gameweek can't be checked
+    """
+    global _refetch_dir, _refetch_keeps
+    current = get_bootstrap_gameweek(_request_bootstrap()) == gameweek
+    _refetch_dir = os.path.dirname(storage.get_cache_path(gameweek, "live"))
+    _refetch_keeps = () if current else ("bootstrap.json", "league_")
+    _refetched.clear()
+    return current
+
+
+def _load_cached(cache_path: str) -> Optional[Any]:
+    """Cached data, or None if it is missing or due to be downloaded again."""
+    directory, name = os.path.split(cache_path)
+    if directory == _refetch_dir and cache_path not in _refetched and not name.startswith(_refetch_keeps or "\0"):
+        _refetched.add(cache_path)
+        return None
+    return storage.load_from_cache(cache_path)
+
+
 def fetch_league_standings(league_id: int, gameweek: Optional[int] = None) -> Optional[Dict[Any, Any]]:
     """
     Fetch FPL league standings data with caching.
@@ -69,7 +110,7 @@ def fetch_league_standings(league_id: int, gameweek: Optional[int] = None) -> Op
     
     # Try cache first
     if cache_path:
-        cached_data = storage.load_from_cache(cache_path)
+        cached_data = _load_cached(cache_path)
         if cached_data:
             return cached_data
     
@@ -108,7 +149,7 @@ def fetch_manager_gameweek(manager_id: int, gameweek: int) -> Optional[Dict[Any,
     cache_path = storage.get_cache_path(gameweek, "manager", manager_id=manager_id)
     
     # Try cache first
-    cached_data = storage.load_from_cache(cache_path)
+    cached_data = _load_cached(cache_path)
     if cached_data:
         return cached_data
     
@@ -250,7 +291,7 @@ def fetch_bootstrap_data(gameweek: Optional[int] = None) -> Optional[Dict[Any, A
     
     # Try cache first
     if cache_path:
-        cached_data = storage.load_from_cache(cache_path)
+        cached_data = _load_cached(cache_path)
         if cached_data:
             return cached_data
     
@@ -288,7 +329,7 @@ def fetch_gameweek_live(gameweek: int) -> Optional[Dict[Any, Any]]:
     cache_path = storage.get_cache_path(gameweek, "live")
 
     # Try cache first
-    cached_data = storage.load_from_cache(cache_path)
+    cached_data = _load_cached(cache_path)
     if cached_data:
         return cached_data
 
@@ -325,6 +366,42 @@ def get_player_points(live_data: Dict[Any, Any]) -> Dict[int, int]:
         element['id']: element['stats']['total_points']
         for element in live_data.get('elements', [])
     }
+
+
+def fetch_season_fixtures(gameweek: int) -> Optional[list]:
+    """
+    Get the season's matches, with scores and scorers, as of a gameweek.
+
+    Cached only once every match of that gameweek is finished.
+
+    Args:
+        gameweek: Gameweek number (for caching)
+
+    Returns:
+        list: Fixtures, or None on error
+    """
+    cache_path = storage.get_cache_path(gameweek, "season_fixtures")
+
+    cached_data = _load_cached(cache_path)
+    if cached_data:
+        return cached_data
+
+    url = f"https://fantasy.premierleague.com/api/fixtures/"
+
+    try:
+        print(f"🌐 Fetching fixtures from API...")
+        response = requests.get(url)
+        response.raise_for_status()
+        data = response.json()
+        check_live_season()
+
+        if all(m.get("finished_provisional") for m in data if m.get("event") == gameweek):
+            storage.save_to_cache(data, cache_path)
+
+        return data
+    except requests.exceptions.RequestException as e:
+        print(f"Error fetching fixtures: {e}")
+        return None
 
 
 def get_bootstrap_gameweek(bootstrap_data: Dict[Any, Any]) -> Optional[int]:
@@ -418,7 +495,7 @@ def fetch_manager_history(manager_id: int, gameweek: int) -> Optional[Dict[Any, 
     cache_path = storage.get_cache_path(gameweek, "history", manager_id=manager_id)
 
     # Try cache first
-    cached_data = storage.load_from_cache(cache_path)
+    cached_data = _load_cached(cache_path)
     if cached_data:
         return cached_data
 

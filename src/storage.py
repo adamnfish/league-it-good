@@ -58,6 +58,43 @@ def get_config_dir() -> str:
     return config_dir
 
 
+# Directories of files written by the user or on their behalf, which can't be
+# fetched again, so sync and backups carry them along with the cache
+USER_DIRS = ("config", "writeups")
+
+
+def is_user_path(path: str) -> bool:
+    """
+    True for a "/" separated path to a file inside one of the user directories.
+
+    Hidden files, editor backups and paths that could escape the directory are
+    not user files.
+    """
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0] not in USER_DIRS:
+        return False
+    return all(part and not part.startswith(".") and "\\" not in part and not part.endswith("~")
+               for part in parts[1:])
+
+
+def list_user_files() -> List[str]:
+    """
+    Every file in the user directories.
+
+    Returns:
+        list: Sorted paths relative to the data directory, e.g. "config/leagues/1.toml"
+    """
+    data_dir = get_data_dir()
+    paths = []
+    for name in USER_DIRS:
+        for root, _, files in os.walk(os.path.join(data_dir, name)):
+            for file in files:
+                path = os.path.relpath(os.path.join(root, file), data_dir).replace(os.sep, "/")
+                if is_user_path(path):
+                    paths.append(path)
+    return sorted(paths)
+
+
 def resolve_backup_name(backup_name: str) -> str:
     """
     Resolve backup filename to full path in backups directory.
@@ -113,7 +150,7 @@ def get_cache_path(gameweek: int, cache_type: str, league_id: Optional[int] = No
 
     Args:
         gameweek: Gameweek number
-        cache_type: Type of cache ('bootstrap', 'live', 'league', 'manager', or 'history')
+        cache_type: Type of cache ('bootstrap', 'live', 'season_fixtures', 'league', 'manager', or 'history')
         league_id: League ID (required for 'league' type)
         manager_id: Manager ID (required for 'manager' and 'history' types)
 
@@ -127,6 +164,8 @@ def get_cache_path(gameweek: int, cache_type: str, league_id: Optional[int] = No
         return os.path.join(cache_dir, "bootstrap.json")
     elif cache_type == "live":
         return os.path.join(cache_dir, "live.json")
+    elif cache_type == "season_fixtures":
+        return os.path.join(cache_dir, "season_fixtures.json")
     elif cache_type == "league":
         return os.path.join(cache_dir, f"league_{league_id}.json")
     elif cache_type == "manager":
@@ -288,7 +327,7 @@ def generate_backup_filename(prefix: str = "fpl-cache") -> str:
 
 def export_backup(output_path: Optional[str] = None) -> str:
     """
-    Export cache to backup archive.
+    Export the cache and user files to a backup archive.
 
     Args:
         output_path: Optional path for backup file. If None, generates timestamped
@@ -298,11 +337,12 @@ def export_backup(output_path: Optional[str] = None) -> str:
         str: Path to created backup file
 
     Raises:
-        FileNotFoundError: If cache directory doesn't exist or is empty
+        FileNotFoundError: If there are no cache or user files
     """
     cache_dir = os.path.join(get_data_dir(), "cache")
+    user_files = list_user_files()
 
-    if not os.path.exists(cache_dir):
+    if not os.path.exists(cache_dir) and not user_files:
         raise FileNotFoundError(f"Cache directory not found: {cache_dir}")
 
     # Generate output path if not provided
@@ -320,7 +360,7 @@ def export_backup(output_path: Optional[str] = None) -> str:
         gw_count = 0
         file_count = 0
 
-        for item in os.listdir(cache_dir):
+        for item in os.listdir(cache_dir) if os.path.isdir(cache_dir) else []:
             item_path = os.path.join(cache_dir, item)
             if os.path.isdir(item_path) and item.startswith("gw"):
                 gw_count += 1
@@ -332,6 +372,10 @@ def export_backup(output_path: Optional[str] = None) -> str:
                         arcname = os.path.relpath(file_path, cache_dir)
                         zipf.write(file_path, arcname)
                         file_count += 1
+
+        for path in user_files:
+            zipf.write(os.path.join(get_data_dir(), *path.split("/")), path)
+            file_count += 1
 
         if file_count == 0:
             raise FileNotFoundError("No cache files found to export")
@@ -567,7 +611,7 @@ def _get_related_files(archive_path: str, league_id: int, gameweek: int) -> List
     This includes:
     - The league file itself
     - All manager files for that gameweek
-    - The bootstrap file for that gameweek
+    - The bootstrap, live and fixtures files for that gameweek
 
     Args:
         archive_path: Path to archive
@@ -591,11 +635,11 @@ def _get_related_files(archive_path: str, league_id: int, gameweek: int) -> List
                     files_to_extract.append(file_path)
 
                 # 2. All manager files (we'll import all managers for the gameweek)
-                elif filename.startswith('manager_'):
+                elif filename.startswith(('manager_', 'history_')):
                     files_to_extract.append(file_path)
 
-                # 3. Bootstrap file
-                elif filename == 'bootstrap.json':
+                # 3. Files shared by every league in the gameweek
+                elif filename in ('bootstrap.json', 'live.json', 'season_fixtures.json'):
                     files_to_extract.append(file_path)
 
     return files_to_extract
@@ -610,6 +654,8 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
     - For each pair, checks if cache/gw{N}/league_{id}.json exists locally
     - Imports only missing combinations (along with associated files)
 
+    User files (config and write-ups) are imported one by one, when missing.
+
     Args:
         archive_path: Path to backup file
         dry_run: If True, don't actually import, just report what would happen
@@ -621,7 +667,8 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
                   'league_status': {league_id: {gameweek: status}},
                   'total_imported': int,
                   'total_skipped': int,
-                  'file_count': int
+                  'file_count': int,
+                  'user_files': [paths imported, or to import]
               }
 
     Raises:
@@ -643,6 +690,13 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
         else:
             missing_pairs.append((league_id, gameweek))
 
+    with zipfile.ZipFile(archive_path, 'r') as zipf:
+        user_files = sorted(
+            name for name in zipf.namelist()
+            if is_user_path(name)
+            and not os.path.exists(os.path.join(get_data_dir(), *name.split("/")))
+        )
+
     # Build status report structure
     league_status: Dict[int, Dict[int, str]] = {}
     for league_id, gameweek in all_pairs:
@@ -662,12 +716,13 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
             'total_imported': len(missing_pairs),
             'total_skipped': len(existing_pairs),
             'file_count': 0,
+            'user_files': user_files,
             'dry_run': True
         }
 
     # Create safety backup before importing
     safety_backup = None
-    if missing_pairs:  # Only create backup if we're actually importing something
+    if missing_pairs or user_files:  # Only create backup if we're actually importing something
         try:
             safety_backup = create_safety_backup()
         except FileNotFoundError:
@@ -689,11 +744,16 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
                 zipf.extract(file_path, cache_dir)
                 total_files += 1
 
+        for name in user_files:
+            zipf.extract(name, get_data_dir())
+            total_files += 1
+
     return {
         'safety_backup': safety_backup,
         'league_status': league_status,
         'total_imported': len(missing_pairs),
         'total_skipped': len(existing_pairs),
         'file_count': total_files,
+        'user_files': user_files,
         'dry_run': False
     }
