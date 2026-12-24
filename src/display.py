@@ -819,7 +819,8 @@ def format_backups_list(backups: List[Dict[str, Any]], backups_dir: str) -> None
     print(f"To import from backup: lig import {filename_placeholder} [--dry-run]")
 
 
-def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> None:
+def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool,
+                       fix_bootstraps: bool = False) -> None:
     """
     Display the result of lig sync, grouped by gameweek.
 
@@ -828,6 +829,7 @@ def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> N
         transfers: sync.Transfers chosen for this run
         mode: 'both', 'save' or 'load'
         dry_run: True if nothing was copied
+        fix_bootstraps: True if differing bootstraps were checked for the right copy
     """
     all_paths = plan.local_only + plan.remote_only + plan.identical + plan.conflicts
     if not all_paths:
@@ -857,7 +859,9 @@ def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> N
                 name = path.split('/', 1)[1]
                 if path in transfers.overwritten:
                     name = f"{name} {overwrite_arrow}"
-                conflicts.append(click.style(name, fg='yellow'))
+                elif path in transfers.fixed:
+                    name = f"{name} {'↑' if path in transfers.uploads else '↓'}"
+                conflicts.append(click.style(name, fg='green' if path in transfers.fixed else 'yellow'))
 
         up = count(transfers.uploads, key)
         down = count(transfers.downloads, key)
@@ -880,6 +884,14 @@ def format_sync_report(plan: Any, transfers: Any, mode: str, dry_run: bool) -> N
         where = "S3" if mode == 'save' else "the local cache"
         verb = "Would overwrite" if dry_run else "Overwrote"
         print(click.style(f"! {verb} {len(transfers.overwritten)} file(s) in {where}", fg='yellow'))
+
+    if transfers.fixed:
+        gameweeks = ", ".join(path.split('/')[0].upper() for path in transfers.fixed)
+        print(f"✓ {'Would fix' if dry_run else 'Fixed'} bootstraps with the copy that is right: {gameweeks}")
+    unfixed = [path for path in transfers.skipped_conflicts if path.endswith('/bootstrap.json')]
+    if unfixed and not fix_bootstraps:
+        print(click.style(f"! {len(unfixed)} bootstrap(s) differ: run with --fix-bootstraps to keep the right copies",
+                          fg='yellow'))
 
     if transfers.skipped_conflicts:
         print()

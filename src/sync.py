@@ -27,6 +27,7 @@ from . import storage
 MODES = ("both", "save", "load")
 
 _GAMEWEEK_DIR = re.compile(r"^gw\d+$")
+_BOOTSTRAP = re.compile(r"^gw(\d+)/bootstrap\.json$")
 
 
 @dataclass
@@ -47,6 +48,8 @@ class Transfers:
     overwritten: List[str]
     # Conflicting files left unchanged on both sides
     skipped_conflicts: List[str]
+    # Conflicting bootstraps included in uploads or downloads because only that side's copy is right
+    fixed: List[str] = field(default_factory=list)
 
 
 def remote_prefix(season: str) -> str:
@@ -176,7 +179,64 @@ def plan_sync(local: Dict[str, str], remote: Dict[str, str]) -> SyncPlan:
     return plan
 
 
-def select_transfers(plan: SyncPlan, mode: str, overwrite: bool = False) -> Transfers:
+def is_bootstrap_path(path: str) -> bool:
+    """True for a gameweek's bootstrap, like "gw1/bootstrap.json"."""
+    return bool(_BOOTSTRAP.match(path))
+
+
+def bootstrap_fix_direction(path: str, local: bytes, remote: bytes) -> Optional[str]:
+    """
+    Decide which copy of a conflicting bootstrap should win.
+
+    Args:
+        path: A bootstrap path, like "gw1/bootstrap.json"
+        local: Contents of the local copy
+        remote: Contents of the copy in S3
+
+    Returns:
+        str: "upload" if only the local copy is right for its gameweek,
+             "download" if only the S3 copy is, or None if neither or both are
+    """
+    gameweek = int(_BOOTSTRAP.match(path).group(1))
+    local_correct = storage.is_correct_bootstrap(local, gameweek)
+    remote_correct = storage.is_correct_bootstrap(remote, gameweek)
+    if local_correct and not remote_correct:
+        return "upload"
+    if remote_correct and not local_correct:
+        return "download"
+    return None
+
+
+def find_bootstrap_fixes(client, bucket: str, season: str, plan: SyncPlan) -> Dict[str, str]:
+    """
+    Check each conflicting bootstrap to find which side's copy is right.
+
+    Downloads the S3 copy of each conflicting bootstrap to read it.
+
+    Args:
+        client: boto3 S3 client
+        bucket: Bucket name
+        season: Season label
+        plan: Output of plan_sync()
+
+    Returns:
+        dict: Bootstrap path to "upload" or "download", for those where only one side is right
+    """
+    fixes = {}
+    for path in plan.conflicts:
+        if not is_bootstrap_path(path):
+            continue
+        with open(_local_path(path), "rb") as f:
+            local = f.read()
+        remote = client.get_object(Bucket=bucket, Key=_remote_key(season, path))["Body"].read()
+        direction = bootstrap_fix_direction(path, local, remote)
+        if direction:
+            fixes[path] = direction
+    return fixes
+
+
+def select_transfers(plan: SyncPlan, mode: str, overwrite: bool = False,
+                     bootstrap_fixes: Optional[Dict[str, str]] = None) -> Transfers:
     """
     Choose which files to copy.
 
@@ -184,10 +244,15 @@ def select_transfers(plan: SyncPlan, mode: str, overwrite: bool = False) -> Tran
     "save" only uploads and "load" only downloads. With overwrite, conflicting
     files are also copied in that direction, replacing the other side's copy.
 
+    Bootstraps in bootstrap_fixes are copied from the side whose copy is right,
+    when mode allows that direction. They are never overwritten the other way,
+    even with overwrite.
+
     Args:
         plan: Output of plan_sync()
         mode: One of MODES
         overwrite: Replace conflicting files in the direction given by mode
+        bootstrap_fixes: Output of find_bootstrap_fixes()
 
     Returns:
         Transfers: Files to upload and download
@@ -200,20 +265,28 @@ def select_transfers(plan: SyncPlan, mode: str, overwrite: bool = False) -> Tran
     if overwrite and mode == "both":
         raise ValueError("overwrite needs a direction ('save' or 'load')")
 
+    fixes = bootstrap_fixes or {}
+    allowed = {"upload": mode in ("both", "save"), "download": mode in ("both", "load")}
+    fixed = [path for path in plan.conflicts if path in fixes and allowed[fixes[path]]]
+    unjudged = [path for path in plan.conflicts if path not in fixes]
+
     uploads = list(plan.local_only) if mode in ("both", "save") else []
     downloads = list(plan.remote_only) if mode in ("both", "load") else []
-    overwritten = list(plan.conflicts) if overwrite else []
+    overwritten = list(unjudged) if overwrite else []
 
     if mode == "save":
-        uploads = sorted(uploads + overwritten)
+        uploads += overwritten
     elif mode == "load":
-        downloads = sorted(downloads + overwritten)
+        downloads += overwritten
+    uploads += [path for path in fixed if fixes[path] == "upload"]
+    downloads += [path for path in fixed if fixes[path] == "download"]
 
     return Transfers(
-        uploads=uploads,
-        downloads=downloads,
+        uploads=sorted(uploads),
+        downloads=sorted(downloads),
         overwritten=overwritten,
-        skipped_conflicts=[] if overwrite else list(plan.conflicts),
+        skipped_conflicts=[path for path in plan.conflicts if path not in overwritten and path not in fixed],
+        fixed=fixed,
     )
 
 

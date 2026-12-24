@@ -739,7 +739,9 @@ def export(path):
               help='Treat argument as full path instead of filename in backups directory')
 @click.option('--dry-run', is_flag=True,
               help='Show what would be imported without making changes')
-def import_backup_cmd(backup_name, use_full_path, dry_run):
+@click.option('--fix-bootstraps', is_flag=True,
+              help="Replace local bootstraps that are wrong for their gameweek with the backup's right ones")
+def import_backup_cmd(backup_name, use_full_path, dry_run, fix_bootstraps):
     """Import missing gameweeks from a backup archive.
 
     By default, looks for the backup file in the backups directory by name.
@@ -748,10 +750,16 @@ def import_backup_cmd(backup_name, use_full_path, dry_run):
     Only imports gameweeks that don't already exist in your local cache.
     Creates a safety backup of your current cache before importing.
 
+    A gameweek's bootstrap is only right if it was fetched during that
+    gameweek, and can't be fetched again later. Existing bootstraps are left
+    alone unless --fix-bootstraps is given: then each local one that is wrong
+    is replaced by the backup's copy, if that one is right.
+
     Examples:
       lig import backup-2025-01-15.tar.gz       # Import from backups directory
       lig import backup-2025-01-15.tar.gz --dry-run  # Preview without importing
       lig import /path/to/backup.tar.gz --file  # Import from custom path
+      lig import backup-2025-01-15.tar.gz --fix-bootstraps  # Also fix wrong bootstraps
     """
     # Resolve backup path based on --file flag
     backup_path = backup_name if use_full_path else storage.resolve_backup_name(backup_name)
@@ -768,7 +776,7 @@ def import_backup_cmd(backup_name, use_full_path, dry_run):
             print("⚠️  This backup has no bootstrap data, so its season can't be checked\n")
 
         # Perform import (or dry-run)
-        import_result = storage.import_backup(backup_path, dry_run=dry_run)
+        import_result = storage.import_backup(backup_path, dry_run=dry_run, fix_bootstraps=fix_bootstraps)
 
         # Get league metadata from archive for display
         league_data = storage.describe_backup(backup_path)
@@ -793,6 +801,17 @@ def import_backup_cmd(backup_name, use_full_path, dry_run):
             print(f"↓ Total imported: {import_result['total_imported']} league/gameweek combinations ({import_result['file_count']} files)")
             print(f"↓ Imported: {len(import_result['user_files'])} config and write-up file(s)")
             print(f"- Total skipped: {import_result['total_skipped']} combinations (already exist)")
+
+        fixes = import_result['bootstrap_fixes']
+        if fixes:
+            gameweeks = ", ".join(f"GW{gw}" for gw in fixes)
+            if import_result['bootstraps_fixed']:
+                print(f"✓ Fixed bootstraps: {gameweeks}")
+            elif fix_bootstraps:
+                print(f"✓ Would fix bootstraps: {gameweeks}")
+            else:
+                print(click.style(f"! The backup has right bootstraps for {gameweeks}, where local ones are wrong "
+                                  f"(rerun with --fix-bootstraps to replace them)", fg='yellow'))
 
     except season.SeasonError:
         raise
@@ -839,6 +858,8 @@ def describe(backup_name, use_full_path):
 @click.argument('mode', required=False, type=click.Choice(['save', 'load']))
 @click.option('--overwrite', is_flag=True,
               help='Replace files that differ, in the direction given by MODE')
+@click.option('--fix-bootstraps', is_flag=True,
+              help='Resolve differing bootstraps by copying the one that is right for its gameweek')
 @click.option('--dry-run', is_flag=True,
               help='Show what would be copied without making changes')
 @click.option('--profile', '-p', envvar='LIG_AWS_PROFILE', required=True,
@@ -847,7 +868,7 @@ def describe(backup_name, use_full_path):
               help='S3 bucket holding backups (env: LIG_S3_BUCKET)')
 @click.option('--season', '-s', 'season_label', envvar='LIG_SEASON', default=None,
               help="Season folder in the bucket, e.g. 2026-27 (env: LIG_SEASON, default: the cache's season)")
-def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
+def sync_cmd(mode, overwrite, fix_bootstraps, dry_run, profile, bucket, season_label):
     """Sync the cache, config and write-ups with an S3 bucket.
 
     With no MODE, copies files that exist on only one side, in both
@@ -857,12 +878,18 @@ def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
     left unchanged. Pass --overwrite with a MODE to replace them in that
     direction. 'load --overwrite' creates a safety backup first.
 
+    A gameweek's bootstrap is only right if it was fetched during that
+    gameweek. With --fix-bootstraps, a bootstrap that differs is copied from
+    whichever side has the right one, in the directions MODE allows. A right
+    bootstrap is then never replaced by a wrong one, even with --overwrite.
+
     \b
     Examples:
       lig sync                      # Copy missing files both ways
       lig sync --dry-run            # Preview without making changes
       lig sync save                 # Upload local files missing from S3
       lig sync load --overwrite     # Replace local files that differ from S3
+      lig sync --fix-bootstraps     # Also copy right bootstraps over wrong ones
     """
     from botocore.exceptions import BotoCoreError, ClientError
 
@@ -892,11 +919,12 @@ def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
     try:
         client = sync.make_client(profile)
         plan = sync.plan_sync(sync.scan_local(), sync.scan_remote(client, bucket, season_label))
-        transfers = sync.select_transfers(plan, mode, overwrite)
+        fixes = sync.find_bootstrap_fixes(client, bucket, season_label, plan) if fix_bootstraps else None
+        transfers = sync.select_transfers(plan, mode, overwrite, fixes)
 
         total = len(transfers.uploads) + len(transfers.downloads)
         if not dry_run and total:
-            if mode == 'load' and transfers.overwritten:
+            if any(path in plan.conflicts for path in transfers.downloads):
                 safety_backup = storage.create_safety_backup(prefix="pre-sync")
                 click.echo(f"Created safety backup: {safety_backup}\n")
             with click.progressbar(length=total, label="Copying files") as bar:
@@ -906,7 +934,7 @@ def sync_cmd(mode, overwrite, dry_run, profile, bucket, season_label):
     except (BotoCoreError, ClientError) as e:
         raise click.ClickException(f"S3 sync failed: {e}")
 
-    display.format_sync_report(plan, transfers, mode, dry_run)
+    display.format_sync_report(plan, transfers, mode, dry_run, fix_bootstraps)
 
 
 @cli.group('season', invoke_without_command=True)

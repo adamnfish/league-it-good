@@ -417,10 +417,7 @@ def get_bootstrap_gameweek(bootstrap_data: Dict[Any, Any]) -> Optional[int]:
     Returns:
         int: Current gameweek number, or None if no gameweek had started
     """
-    for event in bootstrap_data.get('events', []):
-        if event.get('is_current'):
-            return event['id']
-    return None
+    return storage.bootstrap_gameweek(bootstrap_data)
 
 
 def get_player_by_id(player_id: int, bootstrap_data: Dict[Any, Any]) -> Optional[Dict[Any, Any]]:
