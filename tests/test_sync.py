@@ -295,3 +295,145 @@ def test_cli_load_overwrite_creates_safety_backup(data_dir, client, monkeypatch)
     assert result.exit_code == 0, result.output
     assert len(list((data_dir / "backups").glob("pre-sync-*.zip"))) == 1
     assert read_local(data_dir, CONFLICT) == REMOTE_VERSION
+
+
+def bootstrap(current: int) -> bytes:
+    """A bootstrap fetched while the given gameweek was current."""
+    return content({"events": [{"id": gw, "is_current": gw == current} for gw in range(1, 4)]})
+
+
+RIGHT = bootstrap(2)
+WRONG = bootstrap(3)
+BOOTSTRAP = "gw2/bootstrap.json"
+
+
+def test_is_correct_bootstrap():
+    assert storage.is_correct_bootstrap(RIGHT, 2)
+    assert not storage.is_correct_bootstrap(WRONG, 2)
+    assert not storage.is_correct_bootstrap(b"not json", 2)
+
+
+@pytest.mark.parametrize("local, remote, direction", [
+    (RIGHT, WRONG, "upload"),
+    (WRONG, RIGHT, "download"),
+    (WRONG, bootstrap(1), None),
+    (RIGHT, content({"events": [{"id": 2, "is_current": True}], "total_players": 1}), None),
+])
+def test_bootstrap_fix_direction(local, remote, direction):
+    assert sync.bootstrap_fix_direction(BOOTSTRAP, local, remote) == direction
+
+
+def run_fix(remote: bytes, mode: str, overwrite: bool = False):
+    client = FakeS3({remote_key(BOOTSTRAP): remote})
+    plan = sync.plan_sync(sync.scan_local_cache(), sync.scan_remote(client, BUCKET, SEASON))
+    fixes = sync.find_bootstrap_fixes(client, BUCKET, SEASON, plan)
+    transfers = sync.select_transfers(plan, mode, overwrite, fixes)
+    sync.execute_transfers(client, BUCKET, SEASON, transfers)
+    return client, transfers
+
+
+def test_fix_bootstraps_downloads_the_right_copy(data_dir):
+    write_local(data_dir, BOOTSTRAP, WRONG)
+
+    _, transfers = run_fix(RIGHT, "both")
+
+    assert read_local(data_dir, BOOTSTRAP) == RIGHT
+    assert transfers.fixed == [BOOTSTRAP]
+    assert transfers.skipped_conflicts == []
+
+
+def test_fix_bootstraps_uploads_the_right_copy(data_dir):
+    write_local(data_dir, BOOTSTRAP, RIGHT)
+
+    client, _ = run_fix(WRONG, "both")
+
+    assert client.objects[remote_key(BOOTSTRAP)] == RIGHT
+
+
+def test_fix_bootstraps_keeps_to_the_direction_of_the_mode(data_dir):
+    write_local(data_dir, BOOTSTRAP, WRONG)
+
+    _, transfers = run_fix(RIGHT, "save")
+
+    assert read_local(data_dir, BOOTSTRAP) == WRONG
+    assert transfers.skipped_conflicts == [BOOTSTRAP]
+
+
+def test_overwrite_never_replaces_a_right_bootstrap_with_a_wrong_one(data_dir):
+    write_local(data_dir, BOOTSTRAP, WRONG)
+
+    client, transfers = run_fix(RIGHT, "save", overwrite=True)
+
+    assert client.objects[remote_key(BOOTSTRAP)] == RIGHT
+    assert transfers.overwritten == []
+
+
+def test_cli_fix_bootstraps_creates_safety_backup(data_dir, monkeypatch):
+    write_local(data_dir, BOOTSTRAP, WRONG)
+    client = FakeS3({remote_key(BOOTSTRAP): RIGHT})
+    monkeypatch.setattr(sync, "make_client", lambda profile: client)
+
+    result = invoke("--fix-bootstraps")
+
+    assert result.exit_code == 0, result.output
+    assert "Fixed bootstraps" in result.output
+    assert len(list((data_dir / "backups").glob("pre-sync-*.zip"))) == 1
+    assert read_local(data_dir, BOOTSTRAP) == RIGHT
+
+
+def test_cli_suggests_fix_bootstraps(data_dir, monkeypatch):
+    write_local(data_dir, BOOTSTRAP, WRONG)
+    monkeypatch.setattr(sync, "make_client", lambda profile: FakeS3({remote_key(BOOTSTRAP): RIGHT}))
+
+    result = invoke()
+
+    assert "--fix-bootstraps" in result.output
+    assert read_local(data_dir, BOOTSTRAP) == WRONG
+
+
+@pytest.fixture
+def archive_with_right_bootstrap(data_dir):
+    """A backup whose GW2 bootstrap is right, with the local one then made wrong."""
+    write_local(data_dir, "gw2/league_1.json", content({"league": {"name": "Test"}}))
+    write_local(data_dir, BOOTSTRAP, RIGHT)
+    archive = storage.export_backup(str(data_dir / "backup.zip"))
+    write_local(data_dir, BOOTSTRAP, WRONG)
+    return archive
+
+
+def test_import_reports_bootstraps_it_could_fix(data_dir, archive_with_right_bootstrap):
+    result = storage.import_backup(archive_with_right_bootstrap)
+
+    assert result["bootstrap_fixes"] == [2]
+    assert not result["bootstraps_fixed"]
+    assert read_local(data_dir, BOOTSTRAP) == WRONG
+
+
+def test_import_fix_bootstraps_replaces_wrong_ones(data_dir, archive_with_right_bootstrap):
+    result = storage.import_backup(archive_with_right_bootstrap, fix_bootstraps=True)
+
+    assert result["bootstraps_fixed"]
+    assert read_local(data_dir, BOOTSTRAP) == RIGHT
+
+
+def test_import_fix_bootstraps_keeps_right_ones(data_dir):
+    write_local(data_dir, "gw2/league_1.json", content({"league": {"name": "Test"}}))
+    write_local(data_dir, BOOTSTRAP, WRONG)
+    archive = storage.export_backup(str(data_dir / "backup.zip"))
+    write_local(data_dir, BOOTSTRAP, RIGHT)
+
+    assert storage.import_backup(archive, fix_bootstraps=True)["bootstrap_fixes"] == []
+    assert read_local(data_dir, BOOTSTRAP) == RIGHT
+
+
+def test_import_of_a_missing_league_keeps_the_local_bootstrap(data_dir):
+    write_local(data_dir, "gw2/league_2.json", content({"league": {"name": "Other"}}))
+    write_local(data_dir, BOOTSTRAP, WRONG)
+    archive = storage.export_backup(str(data_dir / "backup.zip"))
+    (data_dir / "cache" / "gw2" / "league_2.json").unlink()
+    write_local(data_dir, BOOTSTRAP, RIGHT)
+
+    storage.import_backup(archive)
+
+    assert read_local(data_dir, "gw2/league_2.json") is not None
+    assert read_local(data_dir, BOOTSTRAP) == RIGHT

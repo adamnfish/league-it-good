@@ -13,6 +13,7 @@ It only deals with storing and retrieving data from the filesystem.
 
 import json
 import os
+import re
 import zipfile
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Set
@@ -141,6 +142,44 @@ def list_backups() -> List[Dict[str, Any]]:
     backups.sort(key=lambda x: x['modified'], reverse=True)
 
     return backups
+
+
+def bootstrap_gameweek(bootstrap_data: Dict[Any, Any]) -> Optional[int]:
+    """
+    Get the gameweek that was current when the bootstrap data was fetched.
+
+    Args:
+        bootstrap_data: Bootstrap data
+
+    Returns:
+        int: Current gameweek number, or None if no gameweek had started
+    """
+    for event in bootstrap_data.get('events', []):
+        if event.get('is_current'):
+            return event['id']
+    return None
+
+
+def is_correct_bootstrap(data: bytes, gameweek: int) -> bool:
+    """
+    Check whether a bootstrap file is right for the gameweek it is cached under.
+
+    The bootstrap describes FPL at the moment it was fetched, so it is only
+    right for gameweek N if it was fetched between gameweek N's deadline and
+    gameweek N+1's. A copy fetched at any other time can never be corrected
+    from the API, which is why import and sync can swap one in from elsewhere.
+
+    Args:
+        data: Contents of a bootstrap.json file
+        gameweek: The gameweek it is cached under
+
+    Returns:
+        bool: True if it was fetched during that gameweek; False if not, or unreadable
+    """
+    try:
+        return bootstrap_gameweek(json.loads(data)) == gameweek
+    except (ValueError, AttributeError, TypeError):
+        return False
 
 
 def get_cache_path(gameweek: int, cache_type: str, league_id: Optional[int] = None,
@@ -645,7 +684,37 @@ def _get_related_files(archive_path: str, league_id: int, gameweek: int) -> List
     return files_to_extract
 
 
-def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
+def _find_bootstrap_fixes(archive_path: str) -> List[int]:
+    """
+    Find gameweeks whose local bootstrap is wrong and the backup's is right.
+
+    Only bootstraps that exist locally are considered: missing ones arrive
+    with the gameweek's other files.
+
+    Args:
+        archive_path: Path to archive file
+
+    Returns:
+        List of gameweek numbers, sorted
+    """
+    fixes = []
+    with zipfile.ZipFile(archive_path, 'r') as zipf:
+        for name in zipf.namelist():
+            match = re.fullmatch(r'gw(\d+)/bootstrap\.json', name)
+            if not match:
+                continue
+            gameweek = int(match.group(1))
+            local_path = get_cache_path(gameweek, "bootstrap")
+            if not os.path.exists(local_path):
+                continue
+            with open(local_path, 'rb') as f:
+                local_correct = is_correct_bootstrap(f.read(), gameweek)
+            if not local_correct and is_correct_bootstrap(zipf.read(name), gameweek):
+                fixes.append(gameweek)
+    return sorted(fixes)
+
+
+def import_backup(archive_path: str, dry_run: bool = False, fix_bootstraps: bool = False) -> Dict[str, Any]:
     """
     Import missing league/gameweek data from backup.
 
@@ -654,11 +723,17 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
     - For each pair, checks if cache/gw{N}/league_{id}.json exists locally
     - Imports only missing combinations (along with associated files)
 
+    A bootstrap that exists locally is never replaced by a missing combination's
+    import. With fix_bootstraps, a local bootstrap that is wrong for its gameweek
+    is replaced by the backup's copy when that one is right (see
+    is_correct_bootstrap). Without it, those gameweeks are only reported.
+
     User files (config and write-ups) are imported one by one, when missing.
 
     Args:
         archive_path: Path to backup file
         dry_run: If True, don't actually import, just report what would happen
+        fix_bootstraps: Replace wrong local bootstraps with right ones from the backup
 
     Returns:
         dict: Import report with status for each league/gameweek combination
@@ -668,7 +743,9 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
                   'total_imported': int,
                   'total_skipped': int,
                   'file_count': int,
-                  'user_files': [paths imported, or to import]
+                  'user_files': [paths imported, or to import],
+                  'bootstrap_fixes': [gameweeks whose bootstrap the backup can fix],
+                  'bootstraps_fixed': bool (True if those were replaced)
               }
 
     Raises:
@@ -697,6 +774,8 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
             and not os.path.exists(os.path.join(get_data_dir(), *name.split("/")))
         )
 
+    bootstrap_fixes = _find_bootstrap_fixes(archive_path)
+
     # Build status report structure
     league_status: Dict[int, Dict[int, str]] = {}
     for league_id, gameweek in all_pairs:
@@ -717,12 +796,15 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
             'total_skipped': len(existing_pairs),
             'file_count': 0,
             'user_files': user_files,
+            'bootstrap_fixes': bootstrap_fixes,
+            'bootstraps_fixed': False,
             'dry_run': True
         }
 
     # Create safety backup before importing
     safety_backup = None
-    if missing_pairs or user_files:  # Only create backup if we're actually importing something
+    fixing = fix_bootstraps and bool(bootstrap_fixes)
+    if missing_pairs or user_files or fixing:  # Only create backup if we're actually importing something
         try:
             safety_backup = create_safety_backup()
         except FileNotFoundError:
@@ -740,8 +822,16 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
 
             # Extract each file
             for file_path in files_to_extract:
+                # Keep an existing bootstrap: only fix_bootstraps may replace one
+                if file_path.endswith('/bootstrap.json') and os.path.exists(os.path.join(cache_dir, file_path)):
+                    continue
                 # Extract to cache directory
                 zipf.extract(file_path, cache_dir)
+                total_files += 1
+
+        if fixing:
+            for gameweek in bootstrap_fixes:
+                zipf.extract(f"gw{gameweek}/bootstrap.json", cache_dir)
                 total_files += 1
 
         for name in user_files:
@@ -755,5 +845,7 @@ def import_backup(archive_path: str, dry_run: bool = False) -> Dict[str, Any]:
         'total_skipped': len(existing_pairs),
         'file_count': total_files,
         'user_files': user_files,
+        'bootstrap_fixes': bootstrap_fixes,
+        'bootstraps_fixed': fixing,
         'dry_run': False
     }
