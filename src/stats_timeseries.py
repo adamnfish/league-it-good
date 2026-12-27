@@ -113,32 +113,58 @@ def calculate_weekly_rankings(
 
 
 def calculate_cumulative_points(
-    weekly_scores: WeeklySeries,
+    league_id: int,
+    gameweeks: List[int],
 ) -> WeeklySeries:
     """
-    Derive running cumulative totals from weekly scores.
+    Return each manager's running points total at the end of each gameweek.
 
-    This is a pure transformation — it takes the output of
-    calculate_weekly_scores and produces a running sum per manager.
-    Keeping it separate means the weekly scores data isn't recalculated.
+    Built from each gameweek's cumulative `total` (FPL's total_points), not by
+    summing weekly scores: weekly scores are before transfer hits, and a sum
+    loses any gameweek missing from the cache. `total` is net of hits and
+    matches the league table.
+
+    Totals count from the start of the range. For a range starting at GW1 that
+    is the season total; for a range like GW20–38 it is the points scored
+    within the range. The baseline (the total before the range) is worked out
+    from the first gameweek each manager appears in, as
+    total - event_total + event_transfers_cost. For a manager missing from the
+    range's first gameweek, that is their total before they first appear.
 
     Args:
-        weekly_scores: Output of calculate_weekly_scores.
+        league_id: League ID.
+        gameweeks: Sorted list of gameweeks to include.
 
     Returns:
         Dict mapping manager FPL name to a list of (gameweek, cumulative_points)
-        tuples, sorted chronologically.
+        tuples, sorted chronologically. Every series starts at
+        (first gameweek - 1, 0) so all lines share an origin in the chart.
     """
-    cumulative: WeeklySeries = {}
+    if not gameweeks:
+        return {}
 
-    for manager, scores in weekly_scores.items():
-        running = 0
-        # Anchor every manager at (0, 0) so all lines start from the same
-        # origin in the chart — easier to read close races at the start.
-        cumulative[manager] = [(0, 0)]
-        for gameweek, points in sorted(scores, key=lambda x: x[0]):
-            running += points
-            cumulative[manager].append((gameweek, running))
+    origin = gameweeks[0] - 1
+    cumulative: WeeklySeries = {}
+    baselines: Dict[ManagerName, Points] = {}
+
+    for gameweek in gameweeks:
+        records = fpl.load_gameweek_scores(league_id, gameweek)
+        if not records:
+            continue
+
+        for manager in records:
+            name: ManagerName = manager["player_name"]
+            if name not in baselines:
+                if origin == 0:
+                    baselines[name] = 0
+                else:
+                    baselines[name] = (
+                        manager["total"]
+                        - manager["event_total"]
+                        + manager.get("event_transfers_cost", 0)
+                    )
+                cumulative[name] = [(origin, 0)]
+            cumulative[name].append((gameweek, manager["total"] - baselines[name]))
 
     return cumulative
 
@@ -326,8 +352,8 @@ def calculate_all_timeseries(
     """
     Calculate all time series data in one call.
 
-    Computes weekly scores once and derives cumulative points from it,
-    avoiding redundant cache reads.
+    Computes weekly scores once and derives consistency from it, avoiding
+    redundant cache reads.
 
     Args:
         league_id: League ID.
@@ -346,7 +372,7 @@ def calculate_all_timeseries(
     return {
         "weekly_scores": weekly_scores,
         "weekly_rankings": calculate_weekly_rankings(league_id, gameweeks),
-        "cumulative_points": calculate_cumulative_points(weekly_scores),
+        "cumulative_points": calculate_cumulative_points(league_id, gameweeks),
         "wins_losses": calculate_weekly_wins_losses(league_id, gameweeks),
         "consistency": calculate_score_consistency(weekly_scores),
     }
