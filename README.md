@@ -23,6 +23,8 @@ A Python tool for generating comprehensive Fantasy Premier League gameweek summa
   - Weekly scores, league position, and cumulative points across the season
   - Wins/losses, bench points, transfer costs, positional and consistency breakdowns
   - Per-chip return charts
+- Chip deep dives (`lig chip-analysis`) rendered as PNGs:
+  - Each manager's form against the league average either side of their Wildcard
 - Administrative tools:
   - League cache management
   - Skipped section notifications
@@ -138,6 +140,38 @@ lig graphs -l YOUR_LEAGUE_ID -g 1-20
 
 Charts read only from `~/.fpl-tools/cache/` — populate it with `lig fetch`
 or `lig gen` first.
+
+### Chip analysis
+
+`lig chip-analysis` draws a deep-dive chart for each use of a chip. Chips come
+twice a season, so you choose which one by number: Wildcard 1 is played in
+GW2–19 and Wildcard 2 in GW20–38 (the windows come from FPL's data).
+
+```bash
+# One chart per manager who played Wildcard 1
+lig chip-analysis wildcard 1 -l YOUR_LEAGUE_ID
+
+# Compare 6 gameweeks either side instead of 4 (6 is the most)
+lig chip-analysis wildcard 2 -l YOUR_LEAGUE_ID --window 6
+```
+
+Each chart plots the manager's weekly score (after hits) against the league
+average, with the league's lowest-to-highest scores as a band behind. The
+Wildcard week is the manager's avatar, and a step shows their average before
+and after it; the headline is the change in points per week. Weeks in which
+they played another chip are marked, and left out of the averages.
+
+The chart covers the window's gameweeks after the Wildcard, and the same
+number before it, so the comparison stays balanced. If the gameweeks after run
+out (a recent Wildcard has only the gameweeks fetched since), the weeks before
+are cut to match. An early Wildcard has fewer weeks before it (a GW2 Wildcard
+has only GW1), but still gets the full window after. The command says when
+either happens. A Wildcard played late in
+its window needs gameweeks after the window ends, so run this a few weeks after
+the window closes. The command also warns about uncached gameweeks inside a
+window, and about weeks left out for other chips. Output goes to
+`~/.fpl-tools/graphs/<league-id>/chip-analysis/`, using the same league
+config as `lig graphs`.
 
 ### Write-up notes
 
@@ -285,6 +319,7 @@ The script generates:
 
 ### Graphs
 - PNG charts written to `~/.fpl-tools/graphs/<league-id>/`
+- Chip analysis charts written to `~/.fpl-tools/graphs/<league-id>/chip-analysis/`
 - League configs at `~/.fpl-tools/config/leagues/<league-id>.toml`
 - Avatars at `~/.fpl-tools/config/avatars/<name>.png`
 

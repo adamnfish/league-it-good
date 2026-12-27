@@ -19,12 +19,13 @@ from src import stats_timeseries as ts
 # Test data helpers
 # ---------------------------------------------------------------------------
 
-def make_manager(name: str, event_total: int, total: int) -> dict:
+def make_manager(name: str, event_total: int, total: int, transfers_cost: int = 0) -> dict:
     """Build a minimal score record as returned by fpl.load_gameweek_scores."""
     return {
         "player_name": name,
         "event_total": event_total,
         "total": total,
+        "event_transfers_cost": transfers_cost,
     }
 
 
@@ -164,37 +165,59 @@ class TestCalculateWeeklyRankings:
 # ---------------------------------------------------------------------------
 
 class TestCalculateCumulativePoints:
+    def _run(self, gameweeks, data=None):
+        data = GW_DATA if data is None else data
+        with patch(
+            "src.stats_timeseries.fpl.load_gameweek_scores",
+            side_effect=lambda league_id, gw: data.get(gw),
+        ):
+            return ts.calculate_cumulative_points(12345, gameweeks)
+
     def test_running_totals_correct(self):
-        weekly = {
-            "Adam": [(1, 60), (2, 45), (3, 80)],
-            "Beth": [(1, 50), (2, 70), (3, 40)],
-        }
-        result = ts.calculate_cumulative_points(weekly)
+        result = self._run([1, 2, 3])
         # Series is prepended with a (0, 0) origin so all line charts
         # start from the same point.
         assert result["Adam"] == [(0, 0), (1, 60), (2, 105), (3, 185)]
         assert result["Beth"] == [(0, 0), (1, 50), (2, 120), (3, 160)]
 
     def test_single_gameweek(self):
-        weekly = {"Adam": [(1, 60)]}
-        result = ts.calculate_cumulative_points(weekly)
+        result = self._run([1])
         assert result["Adam"] == [(0, 0), (1, 60)]
 
-    def test_empty_input(self):
-        result = ts.calculate_cumulative_points({})
-        assert result == {}
+    def test_empty_gameweeks(self):
+        assert self._run([]) == {}
 
-    def test_out_of_order_input_sorted(self):
-        # Input not sorted — cumulative should still work correctly
-        weekly = {"Adam": [(3, 80), (1, 60), (2, 45)]}
-        result = ts.calculate_cumulative_points(weekly)
-        assert result["Adam"] == [(0, 0), (1, 60), (2, 105), (3, 185)]
+    def test_hits_are_subtracted(self):
+        # Adam scores 45 in GW2 but takes a -8 hit, so his total only rises 37.
+        data = {
+            1: [make_manager("Adam", 60, 60)],
+            2: [make_manager("Adam", 45, 97, transfers_cost=8)],
+        }
+        result = self._run([1, 2], data)
+        assert result["Adam"] == [(0, 0), (1, 60), (2, 97)]
 
-    def test_does_not_mutate_input(self):
-        weekly = {"Adam": [(1, 60), (2, 45)]}
-        original = [t for t in weekly["Adam"]]
-        ts.calculate_cumulative_points(weekly)
-        assert weekly["Adam"] == original
+    def test_missing_gameweek_does_not_lose_points(self):
+        # GW2 is not cached; GW3's total still includes GW2's points.
+        data = {1: MANAGERS_GW1, 3: MANAGERS_GW3}
+        result = self._run([1, 2, 3], data)
+        assert result["Adam"] == [(0, 0), (1, 60), (3, 185)]
+
+    def test_range_counts_from_its_start(self):
+        # GW2-3 only: Adam had 60 before the range, so counts 45 then 125.
+        result = self._run([2, 3])
+        assert result["Adam"] == [(1, 0), (2, 45), (3, 125)]
+        assert result["Beth"] == [(1, 0), (2, 70), (3, 110)]
+
+    def test_range_baseline_accounts_for_hits(self):
+        # Adam's GW2 total of 97 is 60 before the range + 45 - 8 hit.
+        data = {2: [make_manager("Adam", 45, 97, transfers_cost=8)]}
+        result = self._run([2], data)
+        assert result["Adam"] == [(1, 0), (2, 37)]
+
+    def test_matches_final_league_total(self):
+        result = self._run([1, 2, 3])
+        for manager in MANAGERS_GW3:
+            assert result[manager["player_name"]][-1] == (3, manager["total"])
 
 
 # ---------------------------------------------------------------------------
@@ -365,19 +388,9 @@ class TestCalculateAllTimeseries:
             "consistency",
         }
 
-    def test_cumulative_derived_from_weekly_scores(self):
+    def test_cumulative_matches_league_totals(self):
         with patch("src.stats_timeseries.fpl.load_gameweek_scores", side_effect=fake_load):
             result = ts.calculate_all_timeseries(12345, [1, 2, 3])
-        # Adam: 60 + 45 + 80 = 185 cumulative at GW3
+        # Adam's GW3 league total is 185
         cumulative = result["cumulative_points"]
         assert cumulative["Adam"][-1] == (3, 185)
-
-    def test_weekly_scores_and_cumulative_consistent(self):
-        with patch("src.stats_timeseries.fpl.load_gameweek_scores", side_effect=fake_load):
-            result = ts.calculate_all_timeseries(12345, [1, 2, 3])
-        weekly = result["weekly_scores"]
-        cumulative = result["cumulative_points"]
-        for manager in weekly:
-            total_from_weekly = sum(pts for _, pts in weekly[manager])
-            final_cumulative = cumulative[manager][-1][1]
-            assert total_from_weekly == final_cumulative

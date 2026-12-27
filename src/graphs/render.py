@@ -583,6 +583,41 @@ def save_figure(
     plt.close(fig)
 
 
+def find_text_problems(fig: matplotlib.figure.Figure) -> list[str]:
+    """
+    Find text that overlaps other text or runs off the figure.
+
+    Checks every visible, non-empty text placed on the figure or its axes
+    (titles, labels, annotations — not tick labels). Useful in tests to catch
+    labels that collide as data changes.
+
+    Args:
+        fig: A drawn or undrawn Figure (it is drawn here to measure text).
+
+    Returns:
+        list: One description per problem; empty when the text all fits.
+    """
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    figure_box = fig.bbox
+
+    texts = [t for t in fig.texts if t.get_visible() and t.get_text().strip()]
+    for ax in fig.axes:
+        texts += [t for t in ax.texts if t.get_visible() and t.get_text().strip()]
+
+    boxes = [(t.get_text().replace("\n", " "), t.get_window_extent(renderer)) for t in texts]
+    problems = []
+    for label, box in boxes:
+        if (box.x0 < figure_box.x0 or box.y0 < figure_box.y0
+                or box.x1 > figure_box.x1 or box.y1 > figure_box.y1):
+            problems.append(f"'{label}' runs off the figure")
+    for i, (label_a, box_a) in enumerate(boxes):
+        for label_b, box_b in boxes[i + 1:]:
+            if box_a.overlaps(box_b):
+                problems.append(f"'{label_a}' overlaps '{label_b}'")
+    return problems
+
+
 # ---------------------------------------------------------------------------
 # Bar chart drawing helpers
 # Shared by chips.py, bars.py — called once per manager row

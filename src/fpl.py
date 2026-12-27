@@ -228,7 +228,9 @@ def load_gameweek_scores(league_id: int, gameweek: int) -> Optional[list]:
             'player_name': str — manager's name
             'entry_name':  str — manager's team name
             'event_total': int — gameweek points (authoritative)
-            'total':       int — cumulative points (authoritative)
+            'total':       int — cumulative points (authoritative), net of hits
+            'event_transfers_cost': int — points deducted for transfers that
+                                    gameweek (0 when the picks file is missing)
     """
     league_path = storage.get_cache_path(gameweek, "league", league_id=league_id)
     league_data = storage.load_from_cache(league_path)
@@ -248,6 +250,7 @@ def load_gameweek_scores(league_id: int, gameweek: int) -> Optional[list]:
         if "points" in entry_history:
             event_total = entry_history["points"]
             total = entry_history.get("total_points", standings_total)
+            transfers_cost = entry_history.get("event_transfers_cost", 0)
             if event_total != standings_event_total:
                 row_key = (league_id, gameweek, entry)
                 if row_key not in _warned_stale_rows:
@@ -265,6 +268,7 @@ def load_gameweek_scores(league_id: int, gameweek: int) -> Optional[list]:
             )
             event_total = standings_event_total
             total = standings_total
+            transfers_cost = 0
 
         records.append({
             "entry": entry,
@@ -272,6 +276,7 @@ def load_gameweek_scores(league_id: int, gameweek: int) -> Optional[list]:
             "entry_name": manager.get("entry_name"),
             "event_total": event_total,
             "total": total,
+            "event_transfers_cost": transfers_cost,
         })
 
     return records
