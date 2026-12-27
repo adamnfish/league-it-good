@@ -353,6 +353,63 @@ def _slug(text: str) -> str:
     return "-".join("".join(c if c.isalnum() else " " for c in text.lower()).split())
 
 
+def _weeks_text(n: int) -> str:
+    return f"{n} week{'s' if n != 1 else ''}"
+
+
+def _chip_analysis_paths(league_id, config_dir, output_dir):
+    """The league config and output directory for a chip-analysis command."""
+    from .graphs.config import load_league_config, ConfigError
+
+    config_path = Path(config_dir) if config_dir else Path(storage.get_config_dir())
+    output_path = (Path(output_dir) if output_dir
+                   else Path(storage.get_data_dir()) / "graphs" / str(league_id) / "chip-analysis")
+    try:
+        league_config = load_league_config(config_path, league_id)
+    except ConfigError as e:
+        raise click.ClickException(str(e))
+    return league_config, output_path
+
+
+def _chip_analysis_header(chip, number, league_name, analysis, window, output_path):
+    """
+    Print what a chip-analysis command covers, and warn about uncached weeks
+    in the chip's window.
+
+    Returns:
+        bool: Whether anyone played the chip
+    """
+    from . import chip_analysis
+
+    chip_window = analysis.chip_window
+    click.echo(f"\n{chip} {number} for {league_name}")
+    click.echo(f"  Played in:  GW{chip_window.start}–{chip_window.stop}")
+    click.echo(f"  Window:     {window} gameweeks either side")
+    click.echo(f"  Cached to:  GW{analysis.latest_gameweek}")
+    click.echo(f"  Output:     {output_path}")
+
+    if analysis.missing_chip_weeks:
+        click.echo(f"\n⚠️  {chip_analysis.format_gameweeks(analysis.missing_chip_weeks)} not cached: "
+                   f"any {chip} {number} played then can't be found")
+    if not analysis.uses:
+        click.echo(f"\nNo one has played {chip} {number} in the cached gameweeks.")
+        return False
+    click.echo()
+    return True
+
+
+def _chips_left_out(use, span) -> str:
+    """Other chips played in span, e.g. "GW9 WC, GW10 BB"."""
+    from . import chip_analysis
+
+    chip_weeks = {w.gameweek: w.chip for w in use.weeks
+                  if w.chip and w.gameweek != use.gameweek}
+    return ", ".join(
+        f"GW{g} {chip_analysis.CHIP_LABELS.get(chip_weeks[g], chip_weeks[g])}"
+        for g in span if g in chip_weeks
+    )
+
+
 @chip_analysis_group.command('wildcard')
 @click.argument('number', type=click.IntRange(1, 2), metavar='NUMBER')
 @click.option('--league-id', '-l', type=int, required=True, help='FPL league ID')
@@ -376,41 +433,19 @@ def chip_analysis_wildcard_cmd(number, league_id, window, config_dir, output_dir
       lig chip-analysis wildcard 2 -l 123456 --window 6
     """
     from . import chip_analysis
-    from .graphs.config import load_league_config, ConfigError
     from .graphs.charts.wildcard import render_wildcard_chart
 
-    config_path = Path(config_dir) if config_dir else Path(storage.get_config_dir())
-    output_path = (Path(output_dir) if output_dir
-                   else Path(storage.get_data_dir()) / "graphs" / str(league_id) / "chip-analysis")
-
-    try:
-        league_config = load_league_config(config_path, league_id)
-    except ConfigError as e:
-        raise click.ClickException(str(e))
-
+    league_config, output_path = _chip_analysis_paths(league_id, config_dir, output_dir)
     try:
         analysis = chip_analysis.analyse_wildcard(league_id, number, window)
     except ValueError as e:
         raise click.ClickException(str(e))
 
     league_name = league_config.name or analysis.league_name
-    chip_window = analysis.chip_window
     fmt = chip_analysis.format_gameweeks
-
-    click.echo(f"\nWildcard {number} for {league_name}")
-    click.echo(f"  Played in:  GW{chip_window.start}–{chip_window.stop}")
-    click.echo(f"  Window:     {window} gameweeks either side")
-    click.echo(f"  Cached to:  GW{analysis.latest_gameweek}")
-    click.echo(f"  Output:     {output_path}")
-
-    if analysis.missing_chip_weeks:
-        click.echo(f"\n⚠️  {fmt(analysis.missing_chip_weeks)} not cached: "
-                   f"any Wildcard {number} played then can't be found")
-    if not analysis.uses:
-        click.echo(f"\nNo one has played Wildcard {number} in the cached gameweeks.")
+    if not _chip_analysis_header("Wildcard", number, league_name, analysis, window, output_path):
         return
 
-    click.echo()
     for use in sorted(analysis.uses, key=lambda u: (u.gameweek, u.fpl_name)):
         manager_cfg = league_config.get_manager(use.fpl_name)
         display_name = manager_cfg.display_name if manager_cfg else use.fpl_name
@@ -425,22 +460,17 @@ def chip_analysis_wildcard_cmd(number, league_id, window, config_dir, output_dir
         change = "too soon to tell" if use.change is None else f"{use.change:+.1f} pts/wk"
         click.echo(f"  {display_name}, GW{use.gameweek}: {change} → {filename}")
 
-        def weeks_text(n):
-            return f"{n} week{'s' if n != 1 else ''}"
-
         if use.after_cut_by == "season end":
-            click.echo(f"    ⚠️  window cut to {weeks_text(use.after_span)} either side: "
+            click.echo(f"    ⚠️  window cut to {_weeks_text(use.after_span)} either side: "
                        f"the season ends in GW38")
         elif use.after_cut_by == "cache":
             later = min(use.gameweek + window, chip_analysis.SEASON_GAMEWEEKS)
-            click.echo(f"    ⚠️  window cut to {weeks_text(use.after_span)} either side: "
+            click.echo(f"    ⚠️  window cut to {_weeks_text(use.after_span)} either side: "
                        f"{fmt(list(range(analysis.latest_gameweek + 1, later + 1)))} not fetched yet; "
                        f"run again once GW{later} has been fetched")
         if use.before_cut_by_season_start:
-            click.echo(f"    ⚠️  before: {weeks_text(use.before_span)} only, as the season starts in GW1")
+            click.echo(f"    ⚠️  before: {_weeks_text(use.before_span)} only, as the season starts in GW1")
 
-        chip_weeks = {w.gameweek: w.chip for w in use.weeks
-                      if w.chip and w.gameweek != use.gameweek}
         spans = (("before", use.before_weeks, use.before_span,
                   range(use.gameweek - use.before_span, use.gameweek)),
                  ("after", use.after_weeks, use.after_span,
@@ -448,10 +478,7 @@ def chip_analysis_wildcard_cmd(number, league_id, window, config_dir, output_dir
         for side, weeks, length, span in spans:
             if len(weeks) < length:
                 counted = "no weeks" if not weeks else f"only {fmt(weeks)}"
-                chips = ", ".join(
-                    f"GW{g} {chip_analysis.CHIP_LABELS.get(chip_weeks[g], chip_weeks[g])}"
-                    for g in span if g in chip_weeks
-                )
+                chips = _chips_left_out(use, span)
                 left_out = f"; {chips} left out" if chips else ""
                 click.echo(f"    ⚠️  {side}: {counted} to compare{left_out}")
 
@@ -459,6 +486,83 @@ def chip_analysis_wildcard_cmd(number, league_id, window, config_dir, output_dir
             click.echo(f"    ⚠️  {fmt(use.missing_weeks)} missing from the cache")
 
         render_wildcard_chart(use, league_config, league_name, output_path / filename)
+
+    click.echo(f"\n  Done! Output: {output_path}")
+
+
+@chip_analysis_group.command('freehit')
+@click.argument('number', type=click.IntRange(1, 2), metavar='NUMBER')
+@click.option('--league-id', '-l', type=int, required=True, help='FPL league ID')
+@click.option('--window', '-w', type=click.IntRange(1, 6), default=4, show_default=True,
+              help='Gameweeks either side of each Free Hit to average (at most 6).')
+@click.option('--config-dir', '-c', default=None, type=click.Path(file_okay=False),
+              help='Config directory (default: ~/.fpl-tools/config/).')
+@click.option('--output-dir', '-o', default=None, type=click.Path(file_okay=False),
+              help='Output directory (default: ~/.fpl-tools/graphs/<league-id>/chip-analysis/).')
+def chip_analysis_freehit_cmd(number, league_id, window, config_dir, output_dir):
+    """Chart each Free Hit NUMBER (1 or 2) against the manager's average.
+
+    Renders one PNG per manager who played the Free Hit, comparing that
+    week's score (against the league average) with their average over the
+    weeks either side of it. A Free Hit in the latest fetched week is
+    compared with the weeks before it only; run it again later to include
+    the weeks after.
+
+    \b
+    Examples:
+      lig chip-analysis freehit 1 -l 123456
+      lig chip-analysis freehit 2 -l 123456 --window 6
+    """
+    from . import chip_analysis
+    from .graphs.charts.freehit import render_freehit_chart
+
+    league_config, output_path = _chip_analysis_paths(league_id, config_dir, output_dir)
+    try:
+        analysis = chip_analysis.analyse_freehit(league_id, number, window)
+    except ValueError as e:
+        raise click.ClickException(str(e))
+
+    league_name = league_config.name or analysis.league_name
+    fmt = chip_analysis.format_gameweeks
+    if not _chip_analysis_header("Free Hit", number, league_name, analysis, window, output_path):
+        return
+
+    for use in sorted(analysis.uses, key=lambda u: (u.gameweek, u.fpl_name)):
+        manager_cfg = league_config.get_manager(use.fpl_name)
+        display_name = manager_cfg.display_name if manager_cfg else use.fpl_name
+        filename = f"freehit{number}_{_slug(use.fpl_name)}_gw{use.gameweek}.png"
+        span = (list(range(use.gameweek - use.before_span, use.gameweek))
+                + list(range(use.gameweek + 1, use.gameweek + use.after_span + 1)))
+        chips = _chips_left_out(use, span)
+
+        if use.uplift is None:
+            click.echo(f"  {display_name}, GW{use.gameweek}: no weeks to compare with, no chart")
+            if chips:
+                click.echo(f"    ⚠️  {chips} left out of the average")
+            if use.missing_weeks:
+                click.echo(f"    ⚠️  {fmt(use.missing_weeks)} missing from the cache")
+            continue
+
+        click.echo(f"  {display_name}, GW{use.gameweek}: {use.uplift:+.1f} pts vs average, "
+                   f"{use.rank_text} → {filename}")
+
+        if use.after_cut_by == "season end":
+            click.echo(f"    ⚠️  after: {_weeks_text(use.after_span)} only, as the season ends in GW38")
+        elif use.after_cut_by == "cache":
+            later = min(use.gameweek + window, chip_analysis.SEASON_GAMEWEEKS)
+            unfetched = fmt(list(range(analysis.latest_gameweek + 1, later + 1)))
+            counted = ("average from the weeks before only" if use.after_span == 0
+                       else f"after: {_weeks_text(use.after_span)} only")
+            click.echo(f"    ⚠️  {counted}: {unfetched} not fetched yet; "
+                       f"run again once GW{later} has been fetched")
+        if use.before_cut_by_season_start:
+            click.echo(f"    ⚠️  before: {_weeks_text(use.before_span)} only, as the season starts in GW1")
+        if chips:
+            click.echo(f"    ⚠️  {chips} left out of the average")
+        if use.missing_weeks:
+            click.echo(f"    ⚠️  {fmt(use.missing_weeks)} missing from the cache")
+
+        render_freehit_chart(use, league_config, league_name, output_path / filename)
 
     click.echo(f"\n  Done! Output: {output_path}")
 

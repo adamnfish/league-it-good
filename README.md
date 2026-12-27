@@ -25,6 +25,7 @@ A Python tool for generating comprehensive Fantasy Premier League gameweek summa
   - Per-chip return charts
 - Chip deep dives (`lig chip-analysis`) rendered as PNGs:
   - Each manager's form against the league average either side of their Wildcard
+  - How each manager's Free Hit week compared with their average around it
 - Administrative tools:
   - League cache management
   - Skipped section notifications
@@ -145,7 +146,8 @@ or `lig gen` first.
 
 `lig chip-analysis` draws a deep-dive chart for each use of a chip. Chips come
 twice a season, so you choose which one by number: Wildcard 1 is played in
-GW2–19 and Wildcard 2 in GW20–38 (the windows come from FPL's data).
+GW2–19 and Wildcard 2 in GW20–38, and the same for the Free Hit (the windows
+come from FPL's data).
 
 ```bash
 # One chart per manager who played Wildcard 1
@@ -153,25 +155,42 @@ lig chip-analysis wildcard 1 -l YOUR_LEAGUE_ID
 
 # Compare 6 gameweeks either side instead of 4 (6 is the most)
 lig chip-analysis wildcard 2 -l YOUR_LEAGUE_ID --window 6
+
+# One chart per manager who played Free Hit 1
+lig chip-analysis freehit 1 -l YOUR_LEAGUE_ID
 ```
 
 Each chart plots the manager's weekly score (after hits) against the league
-average, with the league's lowest-to-highest scores as a band behind. The
-Wildcard week is the manager's avatar, and a step shows their average before
-and after it; the headline is the change in points per week. Weeks in which
-they played another chip are marked, and left out of the averages.
+average, so gameweeks that score unusually high or low across the league
+(doubles, blanks) don't skew things, with the league's lowest-to-highest
+scores as a band behind. Weeks in which they played another chip are marked,
+and left out of the averages. The command warns about uncached gameweeks
+inside a window and about weeks left out for other chips, rather than
+putting notes on the charts. Output goes to
+`~/.fpl-tools/graphs/<league-id>/chip-analysis/`, using the same league
+config as `lig graphs`.
 
-The chart covers the window's gameweeks after the Wildcard, and the same
+**Wildcard.** The Wildcard week is the manager's avatar, and a step shows
+their average before and after it; the headline is the change in points per
+week. The chart covers the window's gameweeks after the Wildcard, and the same
 number before it, so the comparison stays balanced. If the gameweeks after run
 out (a recent Wildcard has only the gameweeks fetched since), the weeks before
 are cut to match. An early Wildcard has fewer weeks before it (a GW2 Wildcard
 has only GW1), but still gets the full window after. The command says when
-either happens. A Wildcard played late in
-its window needs gameweeks after the window ends, so run this a few weeks after
-the window closes. The command also warns about uncached gameweeks inside a
-window, and about weeks left out for other chips. Output goes to
-`~/.fpl-tools/graphs/<league-id>/chip-analysis/`, using the same league
-config as `lig graphs`.
+either happens. A Wildcard played late in its window needs gameweeks after the
+window ends, so run this a few weeks after the window closes.
+
+**Free Hit.** A Free Hit lasts one week, so the question is whether that week
+stood out. The chart compares the Free Hit week's score with the manager's
+average over the weeks either side of it (4 by default, `--window` up to 6).
+The score line runs through those weeks and skips the Free Hit; the average is
+a short line across the Free Hit week, with a dotted line up (green) or down
+(red) to the manager's avatar at their Free Hit score. The headline is the
+difference in points, with where the Free Hit ranked among those weeks
+("2nd best of 7 weeks"). The weeks either side are pooled into one average, so
+they needn't balance: a Free Hit in the latest fetched week is compared with
+the weeks before it, and the command says to run it again later for the weeks
+after.
 
 ### Write-up notes
 

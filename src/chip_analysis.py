@@ -2,9 +2,17 @@
 Chip Analysis Module - How did each chip use go?
 
 Detailed, per-use analysis of chips, as opposed to the season totals in
-stats.py. Currently covers the Wildcard: for each manager who played a given
-Wildcard (1 or 2), compares their weekly score against the league average in
-the weeks before and after it.
+stats.py. Covers:
+
+    - Wildcard: for each manager who played a given Wildcard (1 or 2),
+      compares their weekly score against the league average in the weeks
+      before and after it.
+    - Free Hit: a one-week chip, so for each manager who played a given Free
+      Hit, compares that week's score with their average over the weeks
+      around it.
+
+Scores are always relative to that gameweek's league average, since some
+gameweeks (doubles, blanks) score much higher or lower than others.
 
 FPL gives each chip twice a season, each with its own window of gameweeks
 (e.g. Wildcard 1 in GW2–19, Wildcard 2 in GW20–38). The windows come from the
@@ -37,6 +45,12 @@ CHIP_LABELS = {
     "manager": "AM",
 }
 
+# Names for chips in messages
+CHIP_NAMES = {
+    "wildcard": "Wildcard",
+    "freehit": "Free Hit",
+}
+
 
 @dataclass
 class ChipWindow:
@@ -52,6 +66,16 @@ class ManagerWeek:
     gameweek: int
     relative: float
     chip: Optional[str]
+
+
+def _after_cut_by(gameweek: int, window: int, after_span: int) -> Optional[str]:
+    """Why the after side is shorter than the window: "season end" or
+    "cache", or None if it isn't."""
+    if after_span >= window:
+        return None
+    if SEASON_GAMEWEEKS - gameweek == after_span:
+        return "season end"
+    return "cache"
 
 
 @dataclass
@@ -87,11 +111,7 @@ class WildcardUse:
     def after_cut_by(self) -> Optional[str]:
         """Why the after side is shorter than the window: "season end" or
         "cache", or None if it isn't."""
-        if self.after_span >= self.window:
-            return None
-        if SEASON_GAMEWEEKS - self.gameweek == self.after_span:
-            return "season end"
-        return "cache"
+        return _after_cut_by(self.gameweek, self.window, self.after_span)
 
     @property
     def change(self) -> Optional[float]:
@@ -107,16 +127,94 @@ class WildcardUse:
 
 
 @dataclass
-class WildcardAnalysis:
-    """Every use of one Wildcard in a league."""
+class FreeHitUse:
+    """One manager's use of a Free Hit, against their average around it."""
+    fpl_name: str
+    number: int
+    gameweek: int
+    # Gameweeks either side asked for, and actually used on each side. Each
+    # side is cut short only by the season or the cache: the weeks are pooled
+    # into one average, so the sides needn't match.
+    window: int
+    before_span: int
+    after_span: int
+    # The manager's weeks from the before window to the after window, in
+    # order, including the Free Hit week
+    weeks: List[ManagerWeek]
+    # League (lowest, highest) score each plotted week, relative to the average
+    league_range: Dict[int, Tuple[float, float]]
+    # Gameweeks counted towards the average: either side, cached, no other chip
+    average_weeks: List[int]
+    average: Optional[float]
+    # Gameweeks inside the window that are not cached
+    missing_weeks: List[int] = field(default_factory=list)
+
+    @property
+    def before_cut_by_season_start(self) -> bool:
+        """Whether the season starting cut the before side short."""
+        return self.gameweek - 1 < self.window
+
+    @property
+    def after_cut_by(self) -> Optional[str]:
+        """Why the after side is shorter than the window: "season end" or
+        "cache", or None if it isn't."""
+        return _after_cut_by(self.gameweek, self.window, self.after_span)
+
+    @property
+    def relative_score(self) -> Optional[float]:
+        """The Free Hit week's own score relative to the league average."""
+        return next((w.relative for w in self.weeks if w.gameweek == self.gameweek), None)
+
+    @property
+    def uplift(self) -> Optional[float]:
+        """The Free Hit week's score minus the average, or None without both."""
+        if self.average is None or self.relative_score is None:
+            return None
+        return self.relative_score - self.average
+
+    @property
+    def rank(self) -> Optional[int]:
+        """Where the Free Hit week ranks among it and the averaged weeks,
+        from 1 (best); ties go to the Free Hit."""
+        score = self.relative_score
+        if score is None:
+            return None
+        scores = {w.gameweek: w.relative for w in self.weeks}
+        return 1 + sum(scores[g] > score for g in self.average_weeks)
+
+    @property
+    def ranked_weeks(self) -> int:
+        """How many weeks the rank is out of: the Free Hit and averaged weeks."""
+        return len(self.average_weeks) + 1
+
+    @property
+    def rank_text(self) -> Optional[str]:
+        """Where the Free Hit week ranked, e.g. "best of 7 weeks" or
+        "2nd best of 7 weeks"."""
+        rank = self.rank
+        if rank is None:
+            return None
+        if rank == 1:
+            place = "best"
+        elif rank == self.ranked_weeks:
+            place = "worst"
+        else:
+            suffix = "th" if 10 <= rank % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(rank % 10, "th")
+            place = f"{rank}{suffix} best"
+        return f"{place} of {self.ranked_weeks} weeks"
+
+
+@dataclass
+class ChipAnalysis:
+    """Every use of one chip (e.g. Wildcard 1) in a league."""
     league_id: int
     league_name: str
     chip_window: ChipWindow
     window: int
     latest_gameweek: int
-    uses: List[WildcardUse]
+    uses: list
     # Gameweeks in the chip's window (up to the latest cached) that are not cached:
-    # a Wildcard played in one of these can't be found
+    # a chip played in one of these can't be found
     missing_chip_weeks: List[int]
 
 
@@ -202,6 +300,16 @@ def _average(values: List[float]) -> Optional[float]:
     return sum(values) / len(values) if values else None
 
 
+def _after_span(gameweek: int, window: int, latest_gameweek: int) -> int:
+    """Gameweeks after a chip to use: the window, cut by season end or cache."""
+    return max(0, min(window, SEASON_GAMEWEEKS - gameweek, latest_gameweek - gameweek))
+
+
+def _counted(span, manager_weeks: Dict[int, ManagerWeek]) -> List[int]:
+    """Gameweeks in span that count: cached, and with no chip played."""
+    return [g for g in span if g in manager_weeks and manager_weeks[g].chip is None]
+
+
 def build_wildcard_use(
     fpl_name: str,
     number: int,
@@ -242,16 +350,13 @@ def build_wildcard_use(
     Returns:
         WildcardUse
     """
-    after_span = max(0, min(window, SEASON_GAMEWEEKS - gameweek, latest_gameweek - gameweek))
+    after_span = _after_span(gameweek, window, latest_gameweek)
     before_span = min(after_span, gameweek - 1)
     before_range = range(gameweek - before_span, gameweek)
     after_range = range(gameweek + 1, gameweek + after_span + 1)
 
-    def counted(span) -> List[int]:
-        return [g for g in span if g in manager_weeks and manager_weeks[g].chip is None]
-
-    before_weeks = counted(before_range)
-    after_weeks = counted(after_range)
+    before_weeks = _counted(before_range, manager_weeks)
+    after_weeks = _counted(after_range, manager_weeks)
     missing = [g for g in list(before_range) + list(after_range) if g not in available]
 
     plotted = [g for g in list(before_range) + [gameweek] + list(after_range)
@@ -274,22 +379,86 @@ def build_wildcard_use(
     )
 
 
-def analyse_wildcard(league_id: int, number: int, window: int = DEFAULT_WINDOW) -> WildcardAnalysis:
+def build_freehit_use(
+    fpl_name: str,
+    number: int,
+    gameweek: int,
+    window: int,
+    manager_weeks: Dict[int, ManagerWeek],
+    league_range: Dict[int, Tuple[float, float]],
+    available: List[int],
+    latest_gameweek: int,
+) -> FreeHitUse:
     """
-    Analyse every use of a Wildcard in a league.
+    Work out one manager's Free Hit week against their average around it.
+
+    The average pools the `window` gameweeks either side of the Free Hit. Each
+    side is cut short only by the start or end of the season, or (after) by
+    the cache running out. Unlike the Wildcard, the sides aren't balanced: a
+    Free Hit is one week, so there is no before and after to compare, and a
+    recent Free Hit can still be compared with the weeks before it.
+
+    Weeks in which the manager played another chip are left out of the
+    average, as are weeks with no cached data; these leave gaps rather than
+    shortening the window.
+
+    Args:
+        fpl_name: Manager's FPL name
+        number: Which Free Hit (1 or 2)
+        gameweek: Gameweek the Free Hit was played
+        window: Gameweeks either side to average
+        manager_weeks: The manager's weeks, from relative_to_average
+        league_range: League range per gameweek, from relative_to_average
+        available: All cached gameweeks
+        latest_gameweek: Latest cached gameweek
+
+    Returns:
+        FreeHitUse
+    """
+    after_span = _after_span(gameweek, window, latest_gameweek)
+    before_span = min(window, gameweek - 1)
+    before_range = range(gameweek - before_span, gameweek)
+    after_range = range(gameweek + 1, gameweek + after_span + 1)
+    span = list(before_range) + list(after_range)
+
+    average_weeks = _counted(span, manager_weeks)
+    plotted = [g for g in list(before_range) + [gameweek] + list(after_range)
+               if g in manager_weeks]
+
+    return FreeHitUse(
+        fpl_name=fpl_name,
+        number=number,
+        gameweek=gameweek,
+        window=window,
+        before_span=before_span,
+        after_span=after_span,
+        weeks=[manager_weeks[g] for g in plotted],
+        league_range={g: league_range[g] for g in plotted if g in league_range},
+        average_weeks=average_weeks,
+        average=_average([manager_weeks[g].relative for g in average_weeks]),
+        missing_weeks=[g for g in span if g not in available],
+    )
+
+
+def _analyse_chip(league_id: int, chip_name: str, number: int, window: int, build_use) -> ChipAnalysis:
+    """
+    Find every use of one of a chip's uses in a league, and build each.
 
     Args:
         league_id: League ID
-        number: Which Wildcard (1 or 2)
-        window: Gameweeks either side of each Wildcard to compare
+        chip_name: FPL chip name, e.g. "wildcard"
+        number: Which use of the chip (1 or 2)
+        window: Gameweeks either side of each use
+        build_use: build_wildcard_use or build_freehit_use
 
     Returns:
-        WildcardAnalysis
+        ChipAnalysis
 
     Raises:
         ValueError: If the league has no cached data, the season has no such
-                    Wildcard, or the window is outside 1 to MAX_WINDOW
+                    chip, or the window is outside 1 to MAX_WINDOW
     """
+    label = CHIP_NAMES.get(chip_name, chip_name)
     if not 1 <= window <= MAX_WINDOW:
         raise ValueError(f"The window must be between 1 and {MAX_WINDOW} gameweeks")
     available = stats.get_available_gameweeks(league_id)
@@ -301,12 +470,12 @@ def analyse_wildcard(league_id: int, number: int, window: int = DEFAULT_WINDOW) 
     latest = max(available)
 
     bootstrap = storage.load_from_cache(storage.get_cache_path(latest, "bootstrap")) or {}
-    windows = chip_windows(bootstrap, "wildcard")
+    windows = chip_windows(bootstrap, chip_name)
     if not windows:
-        raise ValueError(f"The GW{latest} bootstrap data lists no Wildcard chips")
+        raise ValueError(f"The GW{latest} bootstrap data lists no {label} chips")
     chip_window = next((w for w in windows if w.number == number), None)
     if chip_window is None:
-        raise ValueError(f"This season has {len(windows)} Wildcard(s), so there is no Wildcard {number}")
+        raise ValueError(f"This season has {len(windows)} {label}(s), so there is no {label} {number}")
 
     league_data = storage.load_from_cache(storage.get_cache_path(latest, "league", league_id=league_id)) or {}
     league_name = league_data.get("league", {}).get("name") or f"League {league_id}"
@@ -317,8 +486,8 @@ def analyse_wildcard(league_id: int, number: int, window: int = DEFAULT_WINDOW) 
     uses = []
     for gameweek in range(chip_window.start, chip_window.stop + 1):
         for name, (_, chip) in weeks.get(gameweek, {}).items():
-            if chip == "wildcard":
-                uses.append(build_wildcard_use(
+            if chip == chip_name:
+                uses.append(build_use(
                     name, number, gameweek, window,
                     by_manager[name], league_range, available, latest,
                 ))
@@ -328,7 +497,7 @@ def analyse_wildcard(league_id: int, number: int, window: int = DEFAULT_WINDOW) 
         if g not in available
     ]
 
-    return WildcardAnalysis(
+    return ChipAnalysis(
         league_id=league_id,
         league_name=league_name,
         chip_window=chip_window,
@@ -337,6 +506,44 @@ def analyse_wildcard(league_id: int, number: int, window: int = DEFAULT_WINDOW) 
         uses=uses,
         missing_chip_weeks=missing_chip_weeks,
     )
+
+
+def analyse_wildcard(league_id: int, number: int, window: int = DEFAULT_WINDOW) -> ChipAnalysis:
+    """
+    Analyse every use of a Wildcard in a league.
+
+    Args:
+        league_id: League ID
+        number: Which Wildcard (1 or 2)
+        window: Gameweeks either side of each Wildcard to compare
+
+    Returns:
+        ChipAnalysis, with a WildcardUse per use
+
+    Raises:
+        ValueError: If the league has no cached data, the season has no such
+                    Wildcard, or the window is outside 1 to MAX_WINDOW
+    """
+    return _analyse_chip(league_id, "wildcard", number, window, build_wildcard_use)
+
+
+def analyse_freehit(league_id: int, number: int, window: int = DEFAULT_WINDOW) -> ChipAnalysis:
+    """
+    Analyse every use of a Free Hit in a league.
+
+    Args:
+        league_id: League ID
+        number: Which Free Hit (1 or 2)
+        window: Gameweeks either side of each Free Hit to average
+
+    Returns:
+        ChipAnalysis, with a FreeHitUse per use
+
+    Raises:
+        ValueError: If the league has no cached data, the season has no such
+                    Free Hit, or the window is outside 1 to MAX_WINDOW
+    """
+    return _analyse_chip(league_id, "freehit", number, window, build_freehit_use)
 
 
 def format_gameweeks(gameweeks: List[int]) -> str:

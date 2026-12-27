@@ -18,6 +18,7 @@ and collision-aware placement for labels on the plot.
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.figure
@@ -185,42 +186,79 @@ def finish_layout() -> None:
     plt.tight_layout(rect=[0, 0, 1, 0.93])
 
 
+def point_boxes(fig, ax, points: Sequence[Tuple[float, float]], radius_pt: float = 7) -> List[Bbox]:
+    """Square boxes around points given in data coordinates, for use as
+    obstacles: radius_pt is half the box's width, in points."""
+    r = radius_pt * fig.dpi / 72
+    boxes = []
+    for x, y in points:
+        cx, cy = ax.transData.transform((x, y))
+        boxes.append(Bbox.from_extents(cx - r, cy - r, cx + r, cy + r))
+    return boxes
+
+
+def line_boxes(fig, ax, points: Sequence[Tuple[float, float]], half_pt: float = 3) -> List[Bbox]:
+    """
+    Small overlapping boxes along a line through points given in data
+    coordinates, for use as obstacles, so labels keep off the line.
+
+    The boxes are spaced by distance on screen, so steep stretches are
+    covered as well as shallow ones.
+    """
+    r = half_pt * fig.dpi / 72
+    boxes = []
+    for a, b in zip(points, points[1:]):
+        (x0, y0), (x1, y1) = ax.transData.transform([a, b])
+        n = max(1, math.ceil(math.hypot(x1 - x0, y1 - y0) / r))
+        for i in range(n + 1):
+            t = i / n
+            cx, cy = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+            boxes.append(Bbox.from_extents(cx - r, cy - r, cx + r, cy + r))
+    return boxes
+
+
 def place_labels(
     fig: matplotlib.figure.Figure,
     ax,
-    labels: List[Tuple[object, Sequence[float]]],
-    obstacle: Optional[Bbox] = None,
+    labels: List[Tuple[object, Sequence[Tuple[float, float]]]],
+    obstacles: Sequence[Bbox] = (),
 ) -> None:
     """
     Move each label to the first of its offsets where it is clear of the
-    obstacle (e.g. the avatar), other text and the edges of the plot.
+    obstacles (e.g. the avatar), other text and the edges of the plot.
 
     Each label is an annotation positioned by an offset in points from the
-    point it labels; positive offsets put it above, negative below. Labels are
-    placed in order, and each placed label becomes an obstacle for the rest.
+    point it labels, given as (dx, dy). A positive dy puts the label above,
+    a negative one below, and zero centres it vertically; a positive dx puts
+    it to the right, a negative one to the left, and zero keeps the
+    annotation's own horizontal alignment. Labels are placed in order, and
+    each placed label becomes an obstacle for the rest.
 
     Args:
-        fig:      The figure, laid out
-        ax:       The axes holding the labels
-        labels:   (annotation, vertical offsets in points to try, in order)
-        obstacle: Something else to keep clear of, in display coordinates
+        fig:       The figure, laid out
+        ax:        The axes holding the labels
+        labels:    (annotation, (dx, dy) offsets in points to try, in order)
+        obstacles: Other things to keep clear of, in display coordinates
     """
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     own = [label for label, _ in labels]
-    obstacles = ([obstacle] if obstacle is not None else []) + [
+    obstacles = list(obstacles) + [
         t.get_window_extent(renderer) for t in ax.texts
         if t not in own and t.get_visible() and t.get_text().strip()
     ]
     axes_box = ax.get_window_extent(renderer)
 
-    def move(label, offset):
-        label.xyann = (0, offset)
-        label.set_va("bottom" if offset > 0 else "top")
+    def move(label, offset, ha):
+        dx, dy = offset
+        label.xyann = (dx, dy)
+        label.set_va("center" if dy == 0 else ("bottom" if dy > 0 else "top"))
+        label.set_ha(ha if dx == 0 else ("left" if dx > 0 else "right"))
 
     for label, offsets in labels:
+        ha = label.get_ha()
         for offset in offsets:
-            move(label, offset)
+            move(label, offset, ha)
             box = label.get_window_extent(renderer)
             inside = (box.x0 >= axes_box.x0 and box.x1 <= axes_box.x1
                       and box.y0 >= axes_box.y0 and box.y1 <= axes_box.y1)
@@ -228,5 +266,5 @@ def place_labels(
                 break
         else:
             # Nowhere clear: fall back to the preferred offset
-            move(label, offsets[0])
+            move(label, offsets[0], ha)
         obstacles.append(label.get_window_extent(renderer))

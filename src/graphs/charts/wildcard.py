@@ -21,7 +21,7 @@ frame shared with the other chip charts is in chip_common.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -50,9 +50,10 @@ def _describe_window(use: WildcardUse) -> str:
 LABEL_OFFSETS = (7, -7, -26, 26)
 
 
-def _label_offsets(direction: int) -> List[float]:
-    """Offsets to try for an average label, preferring +1 above or -1 below."""
-    return [o * direction if i < 2 else o for i, o in enumerate(LABEL_OFFSETS)]
+def _label_offsets(direction: int) -> List[Tuple[float, float]]:
+    """(dx, dy) offsets to try for an average label, preferring +1 above or
+    -1 below."""
+    return [(0, o * direction if i < 2 else o) for i, o in enumerate(LABEL_OFFSETS)]
 
 
 def _average_label(ax, x: float, average: float, ha: str):
@@ -177,7 +178,7 @@ def build_wildcard_figure(
 
     common.finish_layout()
     common.place_labels(fig, ax, average_labels,
-                        common.avatar_box(fig, ax, use.gameweek, wildcard_y))
+                        [common.avatar_box(fig, ax, use.gameweek, wildcard_y)])
     return fig
 
 

@@ -15,6 +15,8 @@ BOOTSTRAP = {
         {"name": "wildcard", "start_event": 20, "stop_event": 38},
         {"name": "bboost", "start_event": 1, "stop_event": 19},
         {"name": "wildcard", "start_event": 2, "stop_event": 19},
+        {"name": "freehit", "start_event": 2, "stop_event": 19},
+        {"name": "freehit", "start_event": 20, "stop_event": 38},
     ]
 }
 
@@ -182,6 +184,121 @@ class TestBuildWildcardUse:
 
 
 # ---------------------------------------------------------------------------
+# build_freehit_use
+# ---------------------------------------------------------------------------
+
+def build_fh(gameweek, manager_weeks, window=4, available=None, latest=None):
+    available = sorted(manager_weeks) if available is None else available
+    latest = max(manager_weeks) if latest is None else latest
+    league_range = {g: (-10.0, 10.0) for g in manager_weeks}
+    weeks = dict(manager_weeks)
+    if gameweek in weeks:
+        weeks[gameweek] = ManagerWeek(gameweek, weeks[gameweek].relative, "freehit")
+    return ca.build_freehit_use(
+        "Adam", 1, gameweek, window, weeks, league_range, available, latest,
+    )
+
+
+def scored(scores):
+    """A manager's weeks from {gameweek: relative score}."""
+    return {g: ManagerWeek(g, float(v), None) for g, v in scores.items()}
+
+
+class TestBuildFreeHitUse:
+    def test_average_pools_both_sides_without_free_hit_week(self):
+        use = build_fh(10, flat_weeks(range(1, 20)))
+        assert use.average_weeks == [6, 7, 8, 9, 11, 12, 13, 14]
+        assert (use.before_span, use.after_span) == (4, 4)
+
+    def test_average_and_uplift(self):
+        scores = {g: 0 for g in range(1, 20)}
+        scores.update({8: -6, 9: -2, 11: 4, 12: 8, 10: 30})
+        use = build_fh(10, scored(scores), window=2)
+        assert use.average == 1.0
+        assert use.relative_score == 30.0
+        assert use.uplift == 29.0
+
+    def test_other_chip_weeks_left_out_of_average(self):
+        weeks = flat_weeks(range(1, 20), chips={8: "bboost", 12: "wildcard"})
+        use = build_fh(10, weeks)
+        assert use.average_weeks == [6, 7, 9, 11, 13, 14]
+        assert 8 in [w.gameweek for w in use.weeks]
+
+    def test_recent_free_hit_uses_weeks_before_only(self):
+        # Unlike the Wildcard, the before side isn't cut to match the after side
+        use = build_fh(16, flat_weeks(range(1, 17), relative=3.0))
+        assert (use.before_span, use.after_span) == (4, 0)
+        assert use.average_weeks == [12, 13, 14, 15]
+        assert use.average == 3.0
+        assert use.after_cut_by == "cache"
+
+    def test_after_side_cut_by_cache(self):
+        use = build_fh(14, flat_weeks(range(1, 17)))
+        assert (use.before_span, use.after_span) == (4, 2)
+        assert use.after_cut_by == "cache"
+        assert not use.before_cut_by_season_start
+
+    def test_after_side_cut_by_season_end(self):
+        use = build_fh(37, flat_weeks(range(1, 39)))
+        assert (use.before_span, use.after_span) == (4, 1)
+        assert use.after_cut_by == "season end"
+
+    def test_early_free_hit_keeps_full_after_side(self):
+        use = build_fh(2, flat_weeks(range(1, 20)))
+        assert (use.before_span, use.after_span) == (1, 4)
+        assert use.average_weeks == [1, 3, 4, 5, 6]
+        assert use.before_cut_by_season_start
+
+    def test_full_window_not_cut(self):
+        use = build_fh(10, flat_weeks(range(1, 20)))
+        assert use.after_cut_by is None
+        assert not use.before_cut_by_season_start
+
+    def test_missing_cached_week_reported(self):
+        use = build_fh(10, flat_weeks(g for g in range(1, 20) if g != 8))
+        assert use.missing_weeks == [8]
+        assert 8 not in use.average_weeks
+
+    def test_nothing_to_compare(self):
+        weeks = flat_weeks(range(1, 6), chips={1: "wildcard", 3: "bboost", 4: "3xc", 5: "manager"})
+        use = build_fh(2, weeks)
+        assert use.average_weeks == []
+        assert use.average is None
+        assert use.uplift is None
+
+    def test_plotted_weeks_are_the_window_and_free_hit_week(self):
+        use = build_fh(10, flat_weeks(range(1, 25)))
+        assert [w.gameweek for w in use.weeks] == list(range(6, 15))
+        assert sorted(use.league_range) == list(range(6, 15))
+
+    def test_rank_among_averaged_weeks(self):
+        scores = {8: 5, 9: -3, 10: 2, 11: 9, 12: 0}
+        use = build_fh(10, scored(scores), window=2)
+        assert use.rank == 3
+        assert use.ranked_weeks == 5
+        assert use.rank_text == "3rd best of 5 weeks"
+
+    def test_rank_ties_go_to_the_free_hit(self):
+        use = build_fh(10, scored({9: 4, 10: 4, 11: 1}), window=1)
+        assert use.rank == 1
+        assert use.rank_text == "best of 3 weeks"
+
+    def test_rank_text_worst(self):
+        use = build_fh(10, scored({9: 4, 10: -8, 11: 1}), window=1)
+        assert use.rank_text == "worst of 3 weeks"
+
+    @pytest.mark.parametrize("rank, text", [(2, "2nd"), (11, "11th"), (12, "12th"), (13, "13th")])
+    def test_rank_text_ordinals(self, rank, text):
+        scores = {g: 0 for g in range(1, 30)}
+        for g in range(1, rank):
+            scores[g] = 10          # better than the Free Hit
+        scores[15] = 5              # the Free Hit
+        use = build_fh(15, scored(scores), window=14)
+        assert use.rank == rank
+        assert use.rank_text.startswith(f"{text} best")
+
+
+# ---------------------------------------------------------------------------
 # analyse_wildcard
 # ---------------------------------------------------------------------------
 
@@ -235,6 +352,47 @@ class TestAnalyseWildcard:
     def test_no_cached_data(self):
         with pytest.raises(ValueError, match="No cached data"):
             self.run({}, available=[])
+
+
+# ---------------------------------------------------------------------------
+# analyse_freehit
+# ---------------------------------------------------------------------------
+
+class TestAnalyseFreeHit:
+    def run(self, weeks, number=1, available=None):
+        available = sorted(weeks) if available is None else available
+        with patch.object(ca.stats, "get_available_gameweeks", return_value=available), \
+             patch.object(ca.storage, "load_from_cache", side_effect=fake_cache), \
+             patch.object(ca, "load_league_weeks", return_value=weeks):
+            return ca.analyse_freehit(12345, number, window=4)
+
+    def test_finds_free_hits_in_chip_window(self):
+        weeks = {g: {"Adam": (50, None), "Beth": (50, None)} for g in range(1, 17)}
+        weeks[6]["Adam"] = (80, "freehit")
+        weeks[9]["Beth"] = (50, "wildcard")
+        analysis = self.run(weeks)
+        assert [(u.fpl_name, u.gameweek) for u in analysis.uses] == [("Adam", 6)]
+        use = analysis.uses[0]
+        assert isinstance(use, ca.FreeHitUse)
+        assert use.uplift == 15.0      # Adam 15 above the league average, otherwise level
+
+    def test_second_free_hit_only_counts_its_window(self):
+        weeks = {g: {"Adam": (50, None)} for g in range(1, 25)}
+        weeks[6]["Adam"] = (50, "freehit")
+        weeks[22]["Adam"] = (50, "freehit")
+        analysis = self.run(weeks, number=2)
+        assert [u.gameweek for u in analysis.uses] == [22]
+        assert analysis.chip_window == ChipWindow(2, 20, 38)
+
+    def test_no_such_free_hit(self):
+        with pytest.raises(ValueError, match="2 Free Hit\\(s\\), so there is no Free Hit 3"):
+            self.run({1: {"Adam": (50, None)}}, number=3)
+
+    def test_no_free_hits_in_season(self):
+        with patch.object(ca.stats, "get_available_gameweeks", return_value=[1]), \
+             patch.object(ca.storage, "load_from_cache", return_value={"chips": []}):
+            with pytest.raises(ValueError, match="lists no Free Hit chips"):
+                ca.analyse_freehit(12345, 1)
 
 
 # ---------------------------------------------------------------------------

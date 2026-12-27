@@ -172,9 +172,10 @@ def test_average_label_moves_past_an_obstacle():
         width = label.get_window_extent(renderer).width
         # Covers 20 points above and below the line, where the near offsets go
         blocker = Bbox.from_extents(x - width * 2, y - 20, x + width * 2, y + 20)
-        place_labels(fig, ax, [(label, _label_offsets(1))], blocker)
+        place_labels(fig, ax, [(label, _label_offsets(1))], [blocker])
         assert not label.get_window_extent(renderer).overlaps(blocker)
         assert abs(label.xyann[1]) > 20
+        assert label.xyann[0] == 0
     finally:
         plt.close(fig)
 
