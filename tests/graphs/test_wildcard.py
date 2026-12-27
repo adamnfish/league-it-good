@@ -139,7 +139,7 @@ def _use_from_scores(gameweek, scores):
 
 
 def test_average_labels_clear_of_avatar():
-    from src.graphs.charts.wildcard import _avatar_box
+    from src.graphs.charts.chip_common import avatar_box
     # Wildcard week level with both averages
     scores = {g: 3 + (1 if g % 2 else -1) for g in range(2, 11)}
     scores[6] = 3
@@ -148,7 +148,7 @@ def test_average_labels_clear_of_avatar():
     try:
         ax = fig.axes[0]
         renderer = fig.canvas.get_renderer()
-        avatar = _avatar_box(fig, ax, use.gameweek, use.relative_score)
+        avatar = avatar_box(fig, ax, use.gameweek, use.relative_score)
         labels = [t for t in ax.texts if t.get_text().startswith("average ")]
         assert len(labels) == 2
         for label in labels:
@@ -161,7 +161,8 @@ def test_average_labels_clear_of_avatar():
 def test_average_label_moves_past_an_obstacle():
     """A label blocked on both sides of its line moves further out."""
     from matplotlib.transforms import Bbox
-    from src.graphs.charts.wildcard import _place_labels
+    from src.graphs.charts.chip_common import place_labels
+    from src.graphs.charts.wildcard import _label_offsets
     fig = build_wildcard_figure(make_use(8), CONFIG, "League")
     try:
         ax = fig.axes[0]
@@ -171,9 +172,10 @@ def test_average_label_moves_past_an_obstacle():
         width = label.get_window_extent(renderer).width
         # Covers 20 points above and below the line, where the near offsets go
         blocker = Bbox.from_extents(x - width * 2, y - 20, x + width * 2, y + 20)
-        _place_labels(fig, ax, [(label, 1)], blocker)
+        place_labels(fig, ax, [(label, _label_offsets(1))], [blocker])
         assert not label.get_window_extent(renderer).overlaps(blocker)
         assert abs(label.xyann[1]) > 20
+        assert label.xyann[0] == 0
     finally:
         plt.close(fig)
 
@@ -190,5 +192,5 @@ def _contrast(a, b):
 
 def test_average_labels_meet_aaa_contrast():
     from src.graphs import render
-    from src.graphs.charts.wildcard import AVERAGE_LABEL_COLOUR
+    from src.graphs.charts.chip_common import AVERAGE_LABEL_COLOUR
     assert _contrast(AVERAGE_LABEL_COLOUR, render.BACKGROUND) >= 7
